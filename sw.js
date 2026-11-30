@@ -1,11 +1,11 @@
-/* أسفار service worker 0.10.5.
+/* أسفار service worker 0.10.6.
    Opens offline, always: the install step saves the app page itself (the root address) and fails loudly if it cannot,
    so a half-installed copy never takes over. Every release has its own cache name; older caches are removed on activation.
    Pages: cache first (opens at once, also with no connection). In the background the server copy is compared with the saved one;
    if it differs it is saved and the open page is told, so it can offer an update. The page never waits for the network.
    A new release (a changed sw.js) installs next to the running one and waits; the page shows an update bar and the user applies it.
    Only same-origin GET requests are handled. API, font and video requests go straight to the network. */
-const VERSION = "0.10.5";
+const VERSION = "0.10.6";
 const CACHE = "asfar-v" + VERSION;
 const ROOT = new URL("./", self.registration.scope).href;
 const CORE = ["./manifest.webmanifest", "./icon-192.png", "./icon-512.png", "./icon-maskable-512.png"];
@@ -35,14 +35,17 @@ self.addEventListener("message", (e) => {
 
 const tell = () => self.clients.matchAll({ type: "window" }).then((cs) => cs.forEach((c) => c.postMessage({ type: "asfar-update" })));
 
-/* Background check of the page: save and announce it only when the server copy really differs from the saved one. */
+/* Background check of the page: a headers-only HEAD request decides first; the 18 MB body is fetched
+   only when the server headers actually differ from the saved copy's headers. */
 async function refreshPage(c) {
   try {
-    const res = await fetch(ROOT, { cache: "no-cache", credentials: "same-origin" });
-    if (!res || !res.ok) return;
     const old = await c.match(ROOT);
     const sig = (r) => [r.headers.get("etag") || "", r.headers.get("last-modified") || "", r.headers.get("content-length") || ""].join("|");
-    if (old && sig(old) !== "||" && sig(old) === sig(res)) return;
+    const head = await fetch(ROOT, { method: "HEAD", cache: "no-cache", credentials: "same-origin" });
+    if (!head || !head.ok) return;
+    if (old && sig(old) !== "||" && sig(old) === sig(head)) return;
+    const res = await fetch(ROOT, { cache: "no-cache", credentials: "same-origin" });
+    if (!res || !res.ok) return;
     await c.put(ROOT, res.clone());
     if (old) await tell();
   } catch (err) { /* offline: nothing to do */ }

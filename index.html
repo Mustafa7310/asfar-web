@@ -3,7 +3,7 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>أسفار 0.10.5 — مقارنة وقراءة ترجمات الكتاب المقدس</title>
+    <title>أسفار 0.10.6 — مقارنة وقراءة ترجمات الكتاب المقدس</title>
 
     <style>
 .asfar-avatar{display:flex;align-items:center;justify-content:center;border-radius:50%;overflow:hidden;background:var(--accent-primary);color:#fff;font-weight:700;flex-shrink:0}
@@ -8739,7 +8739,7 @@ body.dark-mode #notebook39 .nb41-card,
     if(Array.isArray(value))for(const item of value)for(const field of ['payloadGzip','recipeGzip'])if(item[field+'Ref']){item[field]=CHURCH_TEXT_PAYLOADS[item[field+'Ref']];delete item[field+'Ref'];}
     return value;
   }
-  const APP_VERSION = "0.10.5";
+  const APP_VERSION = "0.10.6";
   function licenseLabel(license) {
     if (license == null || license === "") return "الترخيص غير محدد";
     if (typeof license === "string" || typeof license === "number") return String(license);
@@ -11551,6 +11551,7 @@ body.dark-mode #notebook39 .nb41-card,
       versionFilter: "",
       bibleCache: {},
       downloadedVersions: [],
+      downloadsReadError: "",
       downloadProgress: {},
       downloadCancel: {},
       downloadControllers: {},
@@ -11828,6 +11829,28 @@ body.dark-mode #notebook39 .nb41-card,
         tx.onabort = () => reject(tx.error || new Error("\u062A\u0639\u0630\u0631 \u0627\u0633\u062A\u064A\u0631\u0627\u062F \u0627\u0644\u062A\u0631\u062C\u0645\u0627\u062A"));
       });
     };
+    /* 0.10.6: تحقق فعلي بعد الاستعادة — يعدّ الصفوف والنصوص بمؤشر دون تحميلها كلها، ويقارنها بعناصر الملف قبل إعلان النجاح. */
+    ctx2.verifyDownloadedRecords = async function(expectedIds) {
+      const db = await ctx2.openDownloadDb();
+      return new Promise((resolve, reject) => {
+        const found = new Set(); let rows = 0, withText = 0;
+        const req = db.transaction(ctx2.DOWNLOAD_STORE, "readonly").objectStore(ctx2.DOWNLOAD_STORE).openCursor();
+        req.onsuccess = () => {
+          const cur = req.result;
+          if (!cur) {
+            const missing = (expectedIds || []).map(String).filter((id) => !found.has(id));
+            return resolve({ rows, withText, missing });
+          }
+          const r = cur.value || {};
+          rows++;
+          found.add(String(r.id));
+          const chapters = Object.values(r.chapters || {}).reduce((n, b) => n + Object.keys(b || {}).length, 0);
+          if (chapters > 0 || r.type === "church-text" || r.type === "quran-search-corpus") withText++;
+          cur.continue();
+        };
+        req.onerror = () => reject(req.error);
+      });
+    };
     const backupKeyAllowed37=k=>typeof k==='string'&&k.startsWith('asfar_')&&!/^(asfar_cloud_account|asfar_account_workspaces|asfar_personal_owner|asfar_sync_meta|asfar_cloud_session)/.test(k);
     async function lexicalDb37(){return await new Promise((resolve,reject)=>{const r=indexedDB.open('asfar_linguistic_v1',1);r.onupgradeneeded=()=>{if(!r.result.objectStoreNames.contains('packs'))r.result.createObjectStore('packs',{keyPath:'id'});};r.onsuccess=()=>resolve(r.result);r.onerror=()=>reject(r.error);});}
     async function readLexical37(){const db=await lexicalDb37();try{return await new Promise((resolve,reject)=>{const r=db.transaction('packs','readonly').objectStore('packs').getAll();r.onsuccess=()=>resolve(r.result);r.onerror=()=>reject(r.error);});}finally{db.close();}}
@@ -11936,6 +11959,7 @@ body.dark-mode #notebook39 .nb41-card,
       for (let i = 0; i < localStorage.length; i++) {
         const k = localStorage.key(i);
         if (backupKeyAllowed37(k)) local[k] = localStorage.getItem(k);
+        if (i % 40 === 39) await new Promise((r) => setTimeout(r, 0)); /* 0.10.6: لا تجميد للواجهة */
       }
       const payload = {
         format: "asfar-backup",
@@ -11945,9 +11969,10 @@ body.dark-mode #notebook39 .nb41-card,
         includesSensitive: true,
         createdAt: new Date().toISOString(),
         localStorage: local,
-        translations: await ctx2.readAllDownloadedRecords(),
+        translations: await (async () => { const t = await ctx2.readAllDownloadedRecords(); await new Promise((r) => setTimeout(r, 0)); return t; })(),
         church: await (async () => { const db = await churchDbPromise; if (!db) throw new Error("تعذر قراءة قاعدة بيانات التقليد الكنسي"); return { schema: "asfar-church-data", version: CHURCH_BACKUP_VERSION, stores: await churchReadStores(db) }; })()
       };
+      await new Promise((r) => setTimeout(r, 0));
       const prog = window.asfarProg.start("نسخة احتياطية تلقائية قبل الاستبدال");
       try {
         prog.set(10, "تجميع الملفات");
@@ -12040,20 +12065,25 @@ body.dark-mode #notebook39 .nb41-card,
               if (v !== null) preserved[k] = v;
             }
           });
-          Object.keys(localStorage).filter(backupKeyAllowed37).forEach((k) => localStorage.removeItem(k));
-          incoming.forEach(([k, v]) => localStorage.setItem(k, String(v)));
-          Object.entries(preserved).forEach(([k, v]) => localStorage.setItem(k, v));
+          const toRemove = Object.keys(localStorage).filter(backupKeyAllowed37);
+          for (let i = 0; i < toRemove.length; i++) { localStorage.removeItem(toRemove[i]); if (i % 60 === 59) await new Promise((r) => setTimeout(r, 0)); }
+          for (let i = 0; i < incoming.length; i++) { const [k, v] = incoming[i]; localStorage.setItem(k, String(v)); if (i % 60 === 59) await new Promise((r) => setTimeout(r, 0)); }
+          const preservedEntries = Object.entries(preserved);
+          for (let i = 0; i < preservedEntries.length; i++) { const [k, v] = preservedEntries[i]; localStorage.setItem(k, v); }
+          await new Promise((r) => setTimeout(r, 0));
           await ctx2.replaceDownloadedRecords(data.translations);
         } else {
-          incoming.forEach(([k, v]) => {
+          for (let i = 0; i < incoming.length; i++) {
+            const [k, v] = incoming[i];
             const old = localStorage.getItem(k);
             try {
-              if (old === null) { localStorage.setItem(k, String(v)); return; }
-              localStorage.setItem(k, JSON.stringify(ctx2.mergeStoredValues(JSON.parse(old), JSON.parse(String(v)))));
+              if (old === null) { localStorage.setItem(k, String(v)); }
+              else localStorage.setItem(k, JSON.stringify(ctx2.mergeStoredValues(JSON.parse(old), JSON.parse(String(v)))));
             } catch {
               localStorage.setItem(k, String(v));
             }
-          });
+            if (i % 25 === 24) await new Promise((r) => setTimeout(r, 0));
+          }
           const current = await ctx2.readAllDownloadedRecords(), map = new Map(current.map((x) => [x.id, x]));
           data.translations.forEach((x) => {
             if (x && x.id != null) map.set(x.id, x);
@@ -12066,14 +12096,23 @@ body.dark-mode #notebook39 .nb41-card,
         if (validatedChurch) await churchApplyBackup(validatedChurch, mode);
         if (window.asfarHasIdb(data)) idbRes = await window.asfarIdbImport(data.idb, sel101, mode, prog, 30, 98);
         else if (window.asfarHasIdbStream(data)) idbRes = await window.asfarIdbImportStream(file, headEnd, data, sel101, mode, prog, 30, 98);
-        status.textContent = "\u062A\u0645 \u0627\u0644\u0627\u0633\u062A\u064A\u0631\u0627\u062F \u0628\u0646\u062C\u0627\u062D (" + templateText(data.translations.length) + " \u062A\u0631\u062C\u0645\u0629). \u0623\u0639\u062F \u062A\u062D\u0645\u064A\u0644 \u0627\u0644\u0635\u0641\u062D\u0629 \u0644\u062A\u0637\u0628\u064A\u0642 \u0627\u0644\u0628\u064A\u0627\u0646\u0627\u062A.";
-        prog.finish("تم الاستيراد بنجاح" + (idbRes ? " مع " + idbRes.total + " عنصر من ملفات التطبيق" + (idbRes.skipped ? " (تخطي " + idbRes.skipped + " عنصر لعدم وجود مخزنه)" : "") : "") + ". أعد تحميل التطبيق لتطبيق كل البيانات.", true, true);
+        const expectedIds = (data.translations || []).map((x) => x && x.id).filter((x) => x != null);
+        let verifyNote = "", verifyOk = true;
+        try {
+          const v = await ctx2.verifyDownloadedRecords(expectedIds);
+          if (v.missing.length) { verifyOk = false; verifyNote = " تنبيه بعد التحقق: " + v.missing.length + " عنصر من عناصر الملف لم يُوجد في المكتبة بعد الاستيراد."; }
+          else verifyNote = " تم التحقق من المكتبة فعلًا: كل عناصر الملف (" + expectedIds.length + ") موجودة، و" + v.withText + " عنصرًا في المكتبة بنصوص غير فارغة.";
+        } catch (ve) { verifyOk = false; verifyNote = " تعذّر التحقق من المكتبة بعد الاستيراد: " + (ve.message || ve); }
+        status.textContent = "\u062A\u0645 \u0627\u0644\u0627\u0633\u062A\u064A\u0631\u0627\u062F \u0628\u0646\u062C\u0627\u062D (" + templateText(data.translations.length) + " \u062A\u0631\u062C\u0645\u0629)." + verifyNote + " \u0623\u0639\u062F \u062A\u062D\u0645\u064A\u0644 \u0627\u0644\u0635\u0641\u062D\u0629 \u0644\u062A\u0637\u0628\u064A\u0642 \u0627\u0644\u0628\u064A\u0627\u0646\u0627\u062A.";
+        prog.finish("تم الاستيراد بنجاح" + (idbRes ? " مع " + idbRes.total + " عنصر من ملفات التطبيق" + (idbRes.skipped ? " (تخطي " + idbRes.skipped + " عنصر لعدم وجود مخزنه)" : "") : "") + "." + verifyNote + (verifyOk ? " أعد تحميل التطبيق لتطبيق كل البيانات." : " راجع صفحة قاعدة البيانات قبل إعادة التحميل."), verifyOk, true);
       } catch (e) {
         let rollbackMessage="";
         try {
           if(rollbackLocal){
-            Object.keys(localStorage).forEach(key=>localStorage.removeItem(key));
-            Object.entries(rollbackLocal).forEach(([key,value])=>localStorage.setItem(key,value));
+            const allKeys = Object.keys(localStorage);
+            for(let i=0;i<allKeys.length;i++){localStorage.removeItem(allKeys[i]);if(i%60===59)await new Promise((r)=>setTimeout(r,0));}
+            const rbEntries = Object.entries(rollbackLocal);
+            for(let i=0;i<rbEntries.length;i++){const [key,value]=rbEntries[i];localStorage.setItem(key,value);if(i%60===59)await new Promise((r)=>setTimeout(r,0));}
             if(rollbackTranslations)await ctx2.replaceDownloadedRecords(rollbackTranslations);
             if(rollbackLexicons)await writeLexical37(rollbackLexicons,true);
             if(rollbackNotebook)await window.asfarNotebook39.importBackup(rollbackNotebook,true);
@@ -12596,8 +12635,10 @@ body.dark-mode #notebook39 .nb41-card,
         );
         ctx2.state.downloadedVersions = rows.filter((x) => x.complete && x.id != null).map((x) => String(x.id));
         ctx2.state.incompleteDownloadIds = rows.filter((x) => !x.complete && x.id != null).map((x) => String(x.id));
+        ctx2.state.downloadsReadError = "";
       } catch (e) {
         console.warn("\u062A\u0639\u0630\u0631 \u0642\u0631\u0627\u0621\u0629 \u0645\u0643\u062A\u0628\u0629 \u0627\u0644\u062A\u0631\u062C\u0645\u0627\u062A:", e);
+        ctx2.state.downloadsReadError = String((e && e.message) || e || "خطأ غير معروف");
       }
       ctx2.syncVersionSelections();
       ctx2.renderDownloadsPage();
@@ -12607,6 +12648,25 @@ body.dark-mode #notebook39 .nb41-card,
     ctx2.isVersionDownloaded = function(id) {
       return ctx2.state.downloadedVersions.includes(String(id ?? ""));
     };
+    /* 0.10.6: عدّادات صادقة — الزر يفرّق بين المختارة والمنزّلة فعلًا، وفشل القراءة يظهر للمستخدم بدل صفر مضلّل. */
+    ctx2.selectedCountLabel = function() {
+      const sel = (ctx2.state.selectedVersions || []).length, dl = (ctx2.state.downloadedVersions || []).length;
+      if (ctx2.state.downloadsReadError) return ctx2.toArNum(sel) + " مختارة ⚠";
+      if (sel === dl) return ctx2.toArNum(sel);
+      return ctx2.toArNum(sel) + " مختارة · " + ctx2.toArNum(dl) + " منزّلة";
+    };
+    ctx2.compareEmptyHtml = function() {
+      const err = ctx2.state.downloadsReadError, dl = (ctx2.state.downloadedVersions || []).length;
+      let msg = "";
+      if (err) msg = "تعذّرت قراءة مكتبة الترجمات المنزّلة على هذا الجهاز (" + ctx2.escapeHtml(err) + "). أعد فتح التطبيق، وإن استمرت المشكلة افتح قسم التنزيلات للتحقق من حالة التخزين.";
+      else if (!dl) msg = "لا توجد ترجمات منزّلة على هذا الجهاز بعد. نزّل ترجمة واحدة على الأقل لتظهر في المقارنة.";
+      if (!msg) return '<div class="neu-card p-8 text-center neu-muted">اختر ترجمة واحدة على الأقل</div>';
+      return '<div class="neu-card p-8 text-center neu-muted">' + msg + '<div class="mt-4"><button type="button" class="neu-btn" data-goto-downloads>فتح قسم التنزيلات</button></div></div>';
+    };
+    if (!ctx2.__gotoDownloadsBound) {
+      ctx2.__gotoDownloadsBound = true;
+      document.addEventListener("click", (ev) => { if (ev.target && ev.target.closest && ev.target.closest("[data-goto-downloads]")) ctx2.setPage("downloads"); });
+    }
     ctx2.availableVersions = function() {
       const order = (() => {
         try {
@@ -12697,6 +12757,7 @@ body.dark-mode #notebook39 .nb41-card,
       return true;
     };
     ctx2.syncVersionSelections = function() {
+      if (ctx2.state.downloadsReadError) return; /* 0.10.6: لا تمسح اختيارات المستخدم ولا تحفظ حالة مجهولة عند فشل القراءة */
       try {
         const savedOrder = JSON.parse(localStorage.getItem(KEYS.COMPARE_SELECTED_ORDER_V1) || "null");
         if (Array.isArray(savedOrder) && savedOrder.length) {
@@ -12742,8 +12803,8 @@ body.dark-mode #notebook39 .nb41-card,
         (v) => !q || ctx2.normalizeArabic(`${v.name} ${v.id} ${v.group} ${ctx2.KINDS[v.kind] || ""}`).toLowerCase().includes(q)
       );
       document.getElementById("downloads-total").textContent = `\u0643\u0644 \u0627\u0644\u062A\u0631\u062C\u0645\u0627\u062A: ${ctx2.toArNum(ctx2.VERSIONS.length)}`;
-      document.getElementById("downloads-ready").textContent = `\u062A\u0645 \u062A\u0646\u0632\u064A\u0644\u0647\u0627: ${ctx2.toArNum(ctx2.state.downloadedVersions.length)}`;
-      document.getElementById("menu-download-count").textContent = ctx2.toArNum(ctx2.state.downloadedVersions.length);
+      document.getElementById("downloads-ready").textContent = ctx2.state.downloadsReadError ? "\u062A\u0639\u0630\u0651\u0631\u062A \u0642\u0631\u0627\u0621\u0629 \u0645\u0643\u062A\u0628\u0629 \u0627\u0644\u062A\u0646\u0632\u064A\u0644\u0627\u062A \u0644\u0644\u062A\u062D\u0642\u0642 \u0645\u0646 \u0639\u062F\u062F\u0647\u0627" : `\u062A\u0645 \u062A\u0646\u0632\u064A\u0644\u0647\u0627: ${ctx2.toArNum(ctx2.state.downloadedVersions.length)}`;
+      document.getElementById("menu-download-count").textContent = ctx2.state.downloadsReadError ? "!" : ctx2.toArNum(ctx2.state.downloadedVersions.length);
       const groups = options.group ? [options.group] : (ctx2.__lazyDownloadGroup ? [ctx2.__lazyDownloadGroup] : ctx2.VERSION_GROUPS);
       list.innerHTML = groups.map((g) => {
         const items = rows.filter((v) => v.group === g).sort((a, b) => a.name.localeCompare(b.name, "ar"));
@@ -13300,11 +13361,10 @@ body.dark-mode #notebook39 .nb41-card,
     };
     ctx2.loadCompareChapter = async function() {
       ctx2.updateHash();
-      document.getElementById("selected-count").textContent = ctx2.toArNum(ctx2.state.selectedVersions.length);
+      document.getElementById("selected-count").textContent = ctx2.selectedCountLabel();
       const container = document.getElementById("bible-verses-container");
       if (!ctx2.state.selectedVersions.length) {
-        container.innerHTML =
-          '<div class="neu-card p-8 text-center neu-muted">اختر ترجمة واحدة على الأقل</div>';
+        container.innerHTML = ctx2.compareEmptyHtml();
         return;
       }
       const hasUncachedBeblia = ctx2.state.selectedVersions.some((id) => {
@@ -13329,7 +13389,7 @@ body.dark-mode #notebook39 .nb41-card,
       return '<span class="asfar-compare-move-controls"><button type="button" class="neu-btn-sm" data-move-ver="' + templateText(ctx2.escapeHtml(vid)) + '" data-delta="-1" aria-label="\u062A\u062D\u0631\u064A\u0643 ' + templateText(ctx2.escapeHtml(ctx2.VERSIONS.find((v) => String(v.id) === String(vid))?.name || vid)) + ' \u0644\u0623\u0639\u0644\u0649" title="\u062A\u062D\u0631\u064A\u0643 \u0644\u0623\u0639\u0644\u0649" ' + templateText(idx === 0 ? "disabled" : "") + '>\u2191</button><button type="button" class="neu-btn-sm" data-move-ver="' + templateText(ctx2.escapeHtml(vid)) + '" data-delta="1" aria-label="\u062A\u062D\u0631\u064A\u0643 ' + templateText(ctx2.escapeHtml(ctx2.VERSIONS.find((v) => String(v.id) === String(vid))?.name || vid)) + ' \u0644\u0623\u0633\u0641\u0644" title="\u062A\u062D\u0631\u064A\u0643 \u0644\u0623\u0633\u0641\u0644" ' + templateText(idx === ids.length - 1 ? "disabled" : "") + ">\u2193</button></span>";
     };
     ctx2.renderCompareFromCache = function() {
-      document.getElementById("selected-count").textContent = ctx2.toArNum(ctx2.state.selectedVersions.length);
+      document.getElementById("selected-count").textContent = ctx2.selectedCountLabel();
       const rangeBtn = document.getElementById("btn-clear-range");
       if (ctx2.state.verseRange) {
         rangeBtn.classList.remove("hidden");
@@ -13602,9 +13662,8 @@ ctx2.renderSavedManager=function(){
       ctx2.savePrefs();
       ctx2.renderVersionsAccordion();
       const host = document.getElementById("bible-verses-container");
-      if (host) host.innerHTML =
-        '<div class="neu-card p-8 text-center neu-muted">اختر ترجمة واحدة على الأقل</div>';
-      document.getElementById("selected-count").textContent = "٠";
+      if (host) host.innerHTML = ctx2.compareEmptyHtml();
+      document.getElementById("selected-count").textContent = ctx2.selectedCountLabel();
     };
     ctx2.renderVersionsAccordion = function() {
       const isReadMode = ctx2.state.versionsModalMode === "read";
@@ -23921,21 +23980,128 @@ const WORKSPACES_KEY = 'asfar_account_workspaces_v1';
   const PHOTO_KEY = 'asfar_profile_photo_v1';
   const sessionCache = new Map();
   let owner = localStorage.getItem(OWNER_KEY) || 'guest';
-  function workspaces() {
-    const raw = localStorage.getItem(WORKSPACES_KEY);
-    if (!raw) return {v:1,accounts:{}};
-    let parsed; try { parsed=JSON.parse(raw); } catch { throw new Error('تعذر قراءة مساحات الحسابات. لم تتغير البيانات.'); }
-    if(parsed.v!==1 || !parsed.accounts || typeof parsed.accounts!=='object') throw new Error('مساحات الحسابات غير صالحة.');
+  /* 0.10.6: سجل مساحات الحسابات انتقل من localStorage (صغير وامتلأ عند المستخدم فتعطّل الدخول) إلى IndexedDB.
+     القراءة متزامنة من ذاكرة وسيطة، والكتابة غير متزامنة مع تحقق بالمطابقة الحرفية، والنقل عند الإقلاع لا يحذف النسخة القديمة إلا بعد نجاح الكتابة والتحقق. */
+  const WS_DB = 'asfar_workspaces_v1', WS_STORE = 'kv', WS_ROW = 'registry';
+  let wsMode = 'idb', wsCache = null, wsError = null, wsDbPromise = null;
+  function wsParse(text) {
+    if (text == null) return {v:1,accounts:{}};
+    let parsed; try { parsed = JSON.parse(text); } catch { const err = new Error('تعذر قراءة مساحات الحسابات. لم تتغير البيانات.'); err.__wsParse = true; throw err; }
+    if (parsed.v !== 1 || !parsed.accounts || typeof parsed.accounts !== 'object') { const err = new Error('مساحات الحسابات غير صالحة.'); err.__wsParse = true; throw err; }
     return parsed;
+  }
+  function wsOpenDb() {
+    if (wsDbPromise) return wsDbPromise;
+    wsDbPromise = new Promise((resolve, reject) => {
+      const req = indexedDB.open(WS_DB, 1);
+      req.onupgradeneeded = () => { req.result.createObjectStore(WS_STORE); };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error);
+      req.onblocked = () => reject(new Error('قاعدة مساحات الحسابات محجوبة من نافذة أخرى. أغلق النوافذ الأخرى للتطبيق وحاول مجددًا.'));
+    });
+    wsDbPromise.catch(() => { wsDbPromise = null; });
+    return wsDbPromise;
+  }
+  async function wsReadIdb() {
+    const db = await wsOpenDb();
+    return new Promise((resolve, reject) => {
+      const r = db.transaction(WS_STORE, 'readonly').objectStore(WS_STORE).get(WS_ROW);
+      r.onsuccess = () => resolve(r.result == null ? null : String(r.result));
+      r.onerror = () => reject(r.error);
+    });
+  }
+  async function wsWriteIdb(text) {
+    const db = await wsOpenDb();
+    await new Promise((resolve, reject) => {
+      const tx = db.transaction(WS_STORE, 'readwrite');
+      tx.objectStore(WS_STORE).put(text, WS_ROW);
+      tx.oncomplete = resolve;
+      tx.onerror = () => reject(tx.error);
+      tx.onabort = () => reject(tx.error || new Error('تعذر حفظ مساحات الحسابات.'));
+    });
+    const back = await wsReadIdb();
+    if (back !== text) throw new Error('فشل التحقق من حفظ مساحات الحسابات بعد كتابتها.');
+  }
+  /* حفظ بقايا متعارضة دون الكتابة فوق نسخة سابقة من تبويب قديم آخر */
+  function wsPreserveOrphan(text) {
+    let key = WORKSPACES_KEY + '.orphan', i = 1;
+    while (localStorage.getItem(key) !== null && i < 20) { i++; key = WORKSPACES_KEY + '.orphan.' + i; }
+    localStorage.setItem(key, text);
+  }
+  async function wsBoot() {
+    try {
+      let text = await wsReadIdb().catch(() => null);
+      if (text == null) {
+        let ls = null;
+        try { ls = localStorage.getItem(WORKSPACES_KEY); } catch (e) {}
+        if (ls != null) {
+          await wsWriteIdb(ls);
+          try { localStorage.removeItem(WORKSPACES_KEY); } catch (e) {}
+          text = ls;
+        }
+      } else {
+        let ls = null;
+        try { ls = localStorage.getItem(WORKSPACES_KEY); } catch (e) {}
+        if (ls != null) {
+          /* 0.10.6: بقايا تبويب قديم قد تحمل حسابات/مفاتيح غير موجودة في IDB — دمج بلا فقد قبل الحذف */
+          try {
+            const idbReg = wsParse(text), lsReg = wsParse(ls);
+            let changed = false, conflict = false;
+            for (const [accId, acc] of Object.entries(lsReg.accounts)) {
+              if (!idbReg.accounts[accId]) { idbReg.accounts[accId] = acc; changed = true; continue; }
+              const cur = idbReg.accounts[accId];
+              if (!cur.name && acc.name) { cur.name = acc.name; changed = true; }
+              if (!cur.username && acc.username) { cur.username = acc.username; changed = true; }
+              const ents = cur.entries || (cur.entries = {});
+              for (const [k, v] of Object.entries(acc.entries || {})) {
+                if (!(k in ents)) { ents[k] = v; changed = true; }
+                else if (ents[k] !== v) conflict = true;
+              }
+            }
+            if (changed) { const merged = JSON.stringify(idbReg); await wsWriteIdb(merged); text = merged; }
+            /* تعارض قيم لنفس الحساب: النسختان محفوظتان — IDB يبقى المرجع، والبقايا تُحفظ كاملة تحت مفتاح منفصل */
+            if (conflict) { try { wsPreserveOrphan(ls); } catch (e) {} }
+            try { localStorage.removeItem(WORKSPACES_KEY); } catch (e) {}
+          } catch (mergeErr) {
+            try { wsPreserveOrphan(ls); localStorage.removeItem(WORKSPACES_KEY); } catch (e) {}
+          }
+        }
+      }
+      wsCache = wsParse(text);
+    } catch (e) {
+      if (e && e.__wsParse) { wsMode = 'broken'; wsError = e; }
+      else { wsMode = 'ls'; wsCache = null; }
+    }
+  }
+  const wsBootPromise = wsBoot();
+  function workspaces() {
+    if (wsMode === 'broken') throw wsError;
+    if (wsCache) return wsCache;
+    const raw = localStorage.getItem(WORKSPACES_KEY);
+    return wsParse(raw);
+  }
+  /* كتابة نسخة جديدة من السجل: في وضع IDB تُكتب وتُتحقق قبل اعتمادها؛ في وضع الرجوع localStorage فحص مسبق للمساحة يرفض قبل أي تعديل. */
+  async function wsCommit(nextRegistry) {
+    await wsBootPromise;
+    if (wsMode === 'broken') throw wsError;
+    const text = JSON.stringify(nextRegistry);
+    if (wsMode === 'idb') { await wsWriteIdb(text); wsCache = wsParse(text); return; }
+    let total = 0;
+    for (let i = 0; i < localStorage.length; i++) { const k = localStorage.key(i); total += (String(k).length + String(localStorage.getItem(k) || '').length) * 2; }
+    const cur = (localStorage.getItem(WORKSPACES_KEY) || '').length * 2;
+    const projected = total - cur + text.length * 2;
+    if (projected > 4500000) throw new Error('مساحة التخزين المحلية ممتلئة (سيصبح السجل ' + (Math.round(projected / 104857.6) / 10) + ' م.ب). لم يُحفظ أي تغيير ولم يتم الدخول. صدّر نسخة احتياطية من صفحة قاعدة البيانات، ثم امسح بيانات الموقع من إعدادات المتصفح، ثم أعد الاستيراد.');
+    localStorage.setItem(WORKSPACES_KEY, text);
+    wsCache = wsParse(text);
   }
   function exactPersonal() {
     return Object.fromEntries(PERSONAL_KEYS.concat(SENSITIVE_KEYS).map(k=>[k,localStorage.getItem(k)]).filter(([,v])=>v!==null));
   }
   function profile() { try {return JSON.parse(localStorage.getItem(PROFILE_KEY)||'{}')||{};}catch{return {};}}
-  function rememberAccount() {
-    const all=workspaces();
+  async function rememberAccount() {
+    const all=JSON.parse(JSON.stringify(workspaces()));
     all.accounts[state.id]={...(all.accounts[state.id]||{}),name:state.name,username:state.username||'',entries:exactPersonal()};
-    localStorage.setItem(WORKSPACES_KEY,JSON.stringify(all));
+    await wsCommit(all);
     localStorage.setItem(ACCOUNT_KEY,JSON.stringify({id:state.id,name:state.name,username:state.username||''}));
   }
   function ensureIdle() {
@@ -23950,7 +24116,7 @@ const WORKSPACES_KEY = 'asfar_account_workspaces_v1';
   async function moveWorkspace(next, metadata={}) {
     ensureIdle();
     if(next===owner) return;
-    const all=workspaces(), current=exactPersonal();
+    const all=JSON.parse(JSON.stringify(workspaces())), current=exactPersonal();
     const previous=all.accounts[owner]||{};
     all.accounts[owner]={...previous,entries:current};
     let target=all.accounts[next];
@@ -23963,9 +24129,9 @@ const WORKSPACES_KEY = 'asfar_account_workspaces_v1';
       }
       target={...metadata,entries};all.accounts[next]=target;
     }
-    const keys=PERSONAL_KEYS.concat(SENSITIVE_KEYS), beforeRegistry=localStorage.getItem(WORKSPACES_KEY), beforeOwner=localStorage.getItem(OWNER_KEY);
+    const keys=PERSONAL_KEYS.concat(SENSITIVE_KEYS), beforeRegistry=JSON.stringify(workspaces()), beforeOwner=localStorage.getItem(OWNER_KEY);
     try {
-      localStorage.setItem(WORKSPACES_KEY,JSON.stringify(all));
+      await wsCommit(all);
       keys.forEach(k=>localStorage.removeItem(k));
       Object.entries(target.entries||{}).forEach(([k,v])=>{if(keys.includes(k)&&validValue(k,v))localStorage.setItem(k,v);});
       localStorage.setItem(OWNER_KEY,next);
@@ -23973,7 +24139,7 @@ const WORKSPACES_KEY = 'asfar_account_workspaces_v1';
       window.asfarRefreshPersonalState();
     } catch(e) {
       keys.forEach(k=>localStorage.removeItem(k));Object.entries(current).forEach(([k,v])=>localStorage.setItem(k,v));
-      if(beforeRegistry===null)localStorage.removeItem(WORKSPACES_KEY);else localStorage.setItem(WORKSPACES_KEY,beforeRegistry);
+      try{await wsCommit(JSON.parse(beforeRegistry));}catch(e2){}
       if(beforeOwner===null)localStorage.removeItem(OWNER_KEY);else localStorage.setItem(OWNER_KEY,beforeOwner);
       owner=beforeOwner||'guest';window.asfarRefreshPersonalState();throw e;
     }
@@ -24015,7 +24181,7 @@ const WORKSPACES_KEY = 'asfar_account_workspaces_v1';
       Object.assign(state,{name:p.name,username:p.username});
       localStorage.setItem(PROFILE_KEY,JSON.stringify({name:p.name,username:p.username}));
       if(photo)localStorage.setItem(PHOTO_KEY,photo);else localStorage.removeItem(PHOTO_KEY);
-      rememberAccount();const cached=sessionCache.get(state.id);if(cached)Object.assign(cached,{name:p.name,username:p.username});
+      await rememberAccount();const cached=sessionCache.get(state.id);if(cached)Object.assign(cached,{name:p.name,username:p.username});
       render();await syncPersonal37();$('profile-username-notice').style.color='var(--text-muted)';$('profile-username-notice').textContent='تم حفظ بيانات الملف على هذا الجهاز. راجع حالة المزامنة أدناه للتأكد من وصولها للحساب.';
     } finally {setBusy(false);}
   }
@@ -24284,14 +24450,14 @@ const WORKSPACES_KEY = 'asfar_account_workspaces_v1';
         // Preserve the original baseline and do not upload until the user resolves them.
         const safeEntries=syncStrings37(merged);
         syncApplying37=true;
-        try {if(!equal37(safeEntries,local)){applySyncEntries37(safeEntries);window.asfarRefreshPersonalState();rememberAccount();render();}}
+        try {if(!equal37(safeEntries,local)){applySyncEntries37(safeEntries);window.asfarRefreshPersonalState();await rememberAccount();render();}}
         finally {syncApplying37=false;}
         syncStatus37('تم استرجاع البيانات غير المتعارضة، بما فيها الصورة إن وُجدت. بقيت تغييرات مختلفة تحتاج حل تعارض المزامنة؛ لم نكتب فوق بيانات الحساب.',true);
         $('personal-sync-conflict37').hidden=false;return;
       }
       if(state.id!==identity||owner!==identity)return;
       const entries=syncStrings37(merged);syncApplying37=true;
-      try{if(!equal37(entries,local)){applySyncEntries37(entries);window.asfarRefreshPersonalState();rememberAccount();render();}}finally{syncApplying37=false;}
+      try{if(!equal37(entries,local)){applySyncEntries37(entries);window.asfarRefreshPersonalState();await rememberAccount();render();}}finally{syncApplying37=false;}
       if(state.id!==identity||owner!==identity)return;
       let revision=remote.revision;
       if(!remote.payload||!equal37(entries,decoded.localStorage)){
@@ -24307,7 +24473,7 @@ const WORKSPACES_KEY = 'asfar_account_workspaces_v1';
     if(syncRunning37)return;requireLogin();const remote=await api('GET','/v2/sync'),decoded=remote.payload?await openEnvelope(remote.payload):{localStorage:{}};
     const choice=await window.asfarDecisionModal({title:'حل تعارض المزامنة',body:'وجدنا تعديلات مختلفة في نفس البيانات على جهازين. لن تُستبدل تلقائيًا. احتفظ بنسخة محلية شاملة قبل الاختيار.',choices:[{label:'دمج مع تفضيل بيانات هذا الجهاز عند التعارض',value:'local'},{label:'دمج مع تفضيل بيانات الحساب عند التعارض',value:'remote'},{label:'إلغاء وترك المزامنة متوقفة',value:null}]});
     if(!choice)return;const entries=cloudMergeEntries(decoded.localStorage,choice).entries;
-    const before=exactPersonal();try{syncApplying37=true;applySyncEntries37(entries);const payload=await buildEnvelope(false,entries);await api('POST','/v2/sync',{revision:remote.revision,payload});const meta=syncMeta37();meta[state.id]={entries:collectPersonal(false)};localStorage.setItem(SYNC_META37,JSON.stringify(meta));window.asfarRefreshPersonalState();rememberAccount();render();syncLast37=JSON.stringify(collectPersonal(false));$('personal-sync-conflict37').hidden=true;syncStatus37('تم حل التعارض والمزامنة.');}catch(error){applyPersonal(before,'replace',true);throw error;}finally{syncApplying37=false;}
+    const before=exactPersonal();try{syncApplying37=true;applySyncEntries37(entries);const payload=await buildEnvelope(false,entries);await api('POST','/v2/sync',{revision:remote.revision,payload});const meta=syncMeta37();meta[state.id]={entries:collectPersonal(false)};localStorage.setItem(SYNC_META37,JSON.stringify(meta));window.asfarRefreshPersonalState();await rememberAccount();render();syncLast37=JSON.stringify(collectPersonal(false));$('personal-sync-conflict37').hidden=true;syncStatus37('تم حل التعارض والمزامنة.');}catch(error){applyPersonal(before,'replace',true);throw error;}finally{syncApplying37=false;}
   }
   function scheduleSync37(){if(syncApplying37||!state.token)return;clearTimeout(syncTimer37);syncTimer37=setTimeout(()=>syncPersonal37(),1800);}
   const originalSet37=Storage.prototype.setItem,originalRemove37=Storage.prototype.removeItem;
@@ -24445,7 +24611,7 @@ const WORKSPACES_KEY = 'asfar_account_workspaces_v1';
     if(await moveWorkspace(id,{name:info.name,username:info.username||''})===false) {setStatus("تم إلغاء فتح المساحة. إن كان الحساب جديدًا فقد أُنشئ، ويمكن الدخول إليه لاحقًا.");return;}
     Object.assign(state,{token:res.token,id,name:info.name,username:info.username||'',encKey:keys.encKey,expiresAt:res.expiresAt||Date.now()+14400000});
     localStorage.setItem(PROFILE_KEY,JSON.stringify({name:state.name,username:state.username}));
-    rememberAccount();sessionCache.set(id,{token:state.token,id:state.id,name:state.name,username:state.username,encKey:state.encKey,expiresAt:state.expiresAt});
+    await rememberAccount();sessionCache.set(id,{token:state.token,id:state.id,name:state.name,username:state.username,encKey:state.encKey,expiresAt:state.expiresAt});
     $("cloud-password").value = "";$("cloud-password2").value = "";
     render();setStatus(reg?"تم إنشاء الحساب. احفظ اليوزرنيم وكلمة المرور.":state.username?"تم تسجيل الدخول.":"تم تسجيل الدخول بالحساب القديم. اختر يوزرنيم من الملف الشخصي.");
     await syncPersonal37(true);
@@ -24651,7 +24817,7 @@ window.asfarCloudActions.recoverPhoto = async () => {
     if (!chosen) return;
     if (state.id !== identity || owner !== identity) throw new Error("تغير الحساب. لم نسترجع أي صورة.");
     window.asfarProfile.setPhoto(chosen);
-    rememberAccount();
+    await rememberAccount();
     render();
     await syncPersonal37();
     $("profile-photo-status").textContent = "تم استرجاع الصورة محليًا. راجع حالة المزامنة للتأكد من حفظها بالحساب.";
@@ -24726,7 +24892,7 @@ window.asfarCloudActions.recoverPhoto = async () => {
     }
     applyPersonal(commitEntries, mode==="merge"?"merged":"replace", hasSensitive);
     window.asfarRefreshPersonalState();
-    rememberAccount();render();
+    await rememberAccount();render();
     setStatus("تم الاسترجاع وتحديث البيانات دون إعادة فتح الملف. الاسم واليوزرنيم الحاليان في الحساب لا يتغيران بالنسخ القديمة.");
   }
 
@@ -24754,7 +24920,7 @@ window.asfarCloudActions.recoverPhoto = async () => {
     document.body.appendChild(blocker);
     window.asfarAssistantController?.activeChatController?.abort('account-changed');
   });
-  window.addEventListener('pagehide' ,()=>{try{if((localStorage.getItem(OWNER_KEY)||'guest')!==owner)return;const all=workspaces();all.accounts[owner]={...(all.accounts[owner]||{}),entries:exactPersonal()};localStorage.setItem(WORKSPACES_KEY,JSON.stringify(all));}catch{}});
+  window.addEventListener('pagehide' ,()=>{try{if((localStorage.getItem(OWNER_KEY)||'guest')!==owner)return;const all=JSON.parse(JSON.stringify(workspaces()));all.accounts[owner]={...(all.accounts[owner]||{}),entries:exactPersonal()};wsCommit(all).catch(()=>{});}catch{}});
   function init() {
     if (!$("cloud-account-card") || $("cloud-account-card").dataset.cloudBound) return;
     $("cloud-account-card").dataset.cloudBound = "1";
@@ -32289,31 +32455,51 @@ const B48_ALIASES = {
   }
   /* link map: one vertical flow, every box shows its full text (wrapped), so nothing overlaps; the same drawing is what gets downloaded */
   const mapXml = (t) => String(t ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
+  /* 0.10.6: خريطة الربط بشكلها القديم (دوائر وخطوط مستقيمة) مع منع تداخل النصوص: الأسماء تُختصر لتسع مكانها، تُوزّع على أسطر عند الحاجة، والاسم الكامل يظهر عند الوقوف على العقدة. */
   function mapModel(p) {
-    const W = 360, FS = 13, LH = 21, PAD = 10, GAP = 14, ctx = document.createElement("canvas").getContext("2d");
-    ctx.font = FS + "px sans-serif";
-    const wrap = (txt, maxW) => { const out = []; String(txt || "").split(/\n/).forEach((para) => { let line = ""; para.split(/\s+/).filter(Boolean).forEach((w) => { const tr = line ? line + " " + w : w; if (ctx.measureText(tr).width <= maxW) { line = tr; return; } if (line) out.push(line); line = w; while (ctx.measureText(line).width > maxW) { let k = line.length; while (k > 1 && ctx.measureText(line.slice(0, k)).width > maxW) k--; out.push(line.slice(0, k)); line = line.slice(k); } }); out.push(line); }); return out.length ? out : [""]; };
-    const ev = p.evidence || [], ob = p.objections || [], boxes = [], edges = []; let y = 8;
-    const add = (kind, head, body, color, dark, x0, w) => { const lines = [...(head ? wrap(head, w - 2 * PAD).map((l) => ({ l, b: 1 })) : []), ...wrap(body, w - 2 * PAD).filter((l, i, arr) => body || arr.length > 1 || l).map((l) => ({ l, b: 0 }))].filter((r) => r.l !== ""); if (!lines.length) lines.push({ l: "—", b: 0 }); const h = lines.length * LH + 2 * PAD; const bx = { kind, x: x0, y, w, h, lines, color, dark }; boxes.push(bx); y += h + GAP; return boxes.length - 1; };
-    const q = add("q", "المسألة", p.question || "(بدون نص)", "#e8a33d", true, 10, W - 20);
-    const evIdx = ev.map((e, i) => add("e", "دليل " + (i + 1) + (e.ref ? ": " + e.ref : ""), e.text || "", "#2f7d4f", false, 10, W - 20));
-    evIdx.forEach((k) => edges.push([q, k, 1]));
-    ob.forEach((o, i) => { const t = evIdx.length ? evIdx[i % evIdx.length] : q; const k = add("o", "اعتراض " + (i + 1) + (evIdx.length ? " على الدليل " + ((i % evIdx.length) + 1) : ""), (o.text || "") + (o.reply ? "\nالرد: " + o.reply : ""), "#c0392b", false, 30, W - 40); edges.push([t, k, 2]); });
-    const r = add("r", "النتيجة", p.conclusion || "(بدون نص)", "#3b5bb5", false, 10, W - 20);
-    boxes.forEach((bx, i) => { if (i > q && i < r) edges.push([i, r, 3]); });
-    return { W, H: y, boxes, edges, FS, LH, PAD, q, r };
+    const ev = p.evidence || [], ob = p.objections || [], W = 340, MARGIN = 24, GAPX = 14, SUB = 48, GAPY = 62, nodes = [], edges = [];
+    const measure = (t) => { let w = 0; for (const ch of String(t)) w += /[0-9A-Za-z ]/.test(ch) ? 6.2 : 7; return w; };
+    nodes.push({ x: W / 2, y: 24, t: "المسألة", full: "المسألة", c: "#e8a33d" });
+    function level(items, y0, labelOf) {
+      const n = items.length, idxs = [];
+      if (!n) return { idxs, y1: y0 };
+      const share = (W - MARGIN * 2) / n;
+      const labs = items.map((it, i) => {
+        const full = String(labelOf(it, i));
+        let out = full;
+        while (out.length > 3 && measure(out + "…") > share - 6) out = out.slice(0, -1);
+        return { txt: out.length < full.length ? out + "…" : full, full };
+      });
+      const widest = labs.reduce((m, s) => Math.max(m, measure(s.txt)), 0);
+      const perRow = Math.max(1, Math.min(n, Math.floor((W - MARGIN * 2 + GAPX) / (widest + GAPX))));
+      labs.forEach((s, i) => {
+        const row = Math.floor(i / perRow), col = i % perRow, inRow = Math.min(perRow, n - row * perRow);
+        const x = Math.round((W / 2 + (col - (inRow - 1) / 2) * (widest + GAPX)) * 10) / 10;
+        idxs.push(nodes.length);
+        nodes.push({ x, y: y0 + row * SUB, t: s.txt, full: s.full, c: items[i].c });
+      });
+      return { idxs, y1: y0 + (Math.ceil(n / perRow) - 1) * SUB };
+    }
+    const L1 = level(ev.map((e) => ({ c: "#2f7d4f", e })), 96, (x) => x.e.ref || "دليل");
+    L1.idxs.forEach((k) => edges.push([0, k]));
+    const L2 = level(ob.map((o) => ({ c: "#c0392b", o })), (L1.idxs.length ? L1.y1 : 96) + GAPY, (x, i) => "اعتراض " + (i + 1));
+    L2.idxs.forEach((k, i) => edges.push([L1.idxs.length ? L1.idxs[i % L1.idxs.length] : 0, k]));
+    const ry = (L2.idxs.length ? L2.y1 : (L1.idxs.length ? L1.y1 : 96)) + GAPY - 4;
+    nodes.push({ x: W / 2, y: ry, t: "النتيجة", full: "النتيجة", c: "#3b5bb5" });
+    const last = nodes.length - 1;
+    nodes.slice(1, last).forEach((_, i) => edges.push([i + 1, last]));
+    return { W, H: ry + 36, nodes, edges };
   }
   function mapSvgString(p, forFile) {
-    const m = mapModel(p), { W, boxes } = m, H = m.H;
-    const rail = (n) => (n === 1 ? W - 4 : n === 2 ? 18 : W - 4);
-    const lines = m.edges.map(([a, b, kind]) => { const A = boxes[a], B = boxes[b]; let d; if (kind === 2) d = `M${A.x} ${A.y + A.h / 2} H4 V${B.y + B.h / 2} H${B.x}`; else if (kind === 1) d = `M${A.x + A.w} ${A.y + A.h / 2} H${W - 4} V${B.y + B.h / 2} H${B.x + B.w}`; else d = `M${A.x + A.w} ${A.y + A.h / 2} H${W - 4 + (A.kind === "o" ? 0 : 0)} V${B.y + B.h / 2} H${B.x + B.w}`; return `<path d="${d}" fill="none" stroke="${kind === 2 ? "#c0392b" : "#888"}" stroke-width="1.4" opacity=".7"/>`; }).join("");
-    const rects = boxes.map((bx) => `<rect x="${bx.x}" y="${bx.y}" width="${bx.w}" height="${bx.h}" rx="10" fill="${bx.color}"/>` + bx.lines.map((ln, i) => `<text x="${bx.x + bx.w - m.PAD}" y="${bx.y + m.PAD + (i + 1) * m.LH - 6}" text-anchor="start" direction="rtl" unicode-bidi="plaintext" font-size="${m.FS}" ${ln.b ? 'font-weight="700"' : ""} fill="${bx.dark ? "#1b1b1b" : "#fff"}" style="text-anchor:start">${mapXml(ln.l)}</text>`).join("")).join("");
-    const bg = forFile ? `<rect width="${W}" height="${H}" fill="#fff"/>` : "";
-    return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${W} ${H}" width="${W}" height="${H}" font-family="Noto Naskh Arabic,Amiri,Arial,sans-serif" role="img" aria-label="خريطة ربط">${bg}${lines}${rects}</svg>`;
+    const m = mapModel(p), ink = forFile ? "#1c1c1c" : "var(--text-main)";
+    const bg = forFile ? `<rect width="${m.W}" height="${m.H}" fill="#fff"/>` : "";
+    const lines = m.edges.map(([a, b]) => `<line x1="${m.nodes[a].x}" y1="${m.nodes[a].y}" x2="${m.nodes[b].x}" y2="${m.nodes[b].y}" stroke="#888" stroke-width="1" opacity=".6"/>`).join("");
+    const dots = m.nodes.map((n) => `<circle class="p85-node" data-full="${esc(n.full)}" cx="${n.x}" cy="${n.y}" r="9" fill="${n.c}" style="cursor:pointer"/><text x="${n.x}" y="${n.y + 22}" text-anchor="middle" font-size="11" fill="${ink}">${esc(n.t)}<title>${esc(n.full)}</title></text>`).join("");
+    return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${m.W} ${m.H}" width="${m.W}" height="${m.H}" font-family="Noto Naskh Arabic,Amiri,Arial,sans-serif" role="img" aria-label="خريطة ربط">${bg}${lines}${dots}</svg>`;
   }
   function mapSvg(p) {
     const n = (p.evidence || []).length + (p.objections || []).length;
-    return `<div class="p85-mapbox">${mapSvgString(p, false)}</div><div class="text-xs neu-muted">${n} عقدة بين أدلة واعتراضات. كل صندوق يعرض نصه كاملًا.</div><div class="p85-row"><button type="button" class="neu-btn-sm" data-p85="mapsvg">تنزيل الخريطة SVG</button><button type="button" class="neu-btn-sm" data-p85="mappng">تنزيل الخريطة PNG</button></div>`;
+    return `<div class="p85-mapbox">${mapSvgString(p, false)}</div><div class="text-xs neu-muted" id="p85-mapcap">${n} عقدة بين أدلة واعتراضات. المس أي دائرة لعرض اسمها كاملًا هنا.</div><div class="p85-row"><button type="button" class="neu-btn-sm" data-p85="mapsvg">تنزيل الخريطة SVG</button><button type="button" class="neu-btn-sm" data-p85="mappng">تنزيل الخريطة PNG</button></div>`;
   }
   async function mapDownload(p, kind) {
     const svg = mapSvgString(p, true), name = (p.title || "map").replace(/[\\/:*?"<>|]+/g, "-") + "-map";
@@ -32397,6 +32583,8 @@ const B48_ALIASES = {
   }
   const sel = (a) => document.querySelector(a);
   window.addEventListener("click", (e) => {
+    const mn = e.target.closest?.("circle.p85-node");
+    if (mn) { const cap = document.getElementById("p85-mapcap"); if (cap) cap.textContent = mn.getAttribute("data-full") || ""; return; }
     const b = e.target.closest?.("[data-p85]"); if (!b) return;
     const a = b.dataset.p85;
     if (a === "close") ov.classList.add("hidden");
@@ -35156,7 +35344,7 @@ html body #read-church-view .ds-reader-head, html body #read-jewish-view .ds-rea
 
     sync();
     decorate();
-    window.asfarDesign={ icon:svg, sync:sync, version:'0.10.5' };
+    window.asfarDesign={ icon:svg, sync:sync, version:'0.10.6' };
   });
 })();
 
@@ -36421,29 +36609,63 @@ body.p113-lib #p99-ov{bottom:calc(var(--ds-tab-h) + env(safe-area-inset-bottom,0
 })();
 </script>
 <script id="p130-update">
-/* أسفار 0.10.5: service worker registration, update bar, and the "check for update" action. */
+/* أسفار 0.10.6: service worker registration, update bar, and the "check for update" action.
+   0.10.6: "لاحقًا" يُتذكَّر لكل نسخة (مفتاح صغير محمي من امتلاء التخزين)، وفشل التفعيل أو التنزيل يظهر خطأ عربيًا واضحًا بدل إعادة تحميل صامتة متكررة. */
 (function () {
   var ok = "serviceWorker" in navigator && (location.protocol === "https:" || location.hostname === "localhost");
-  var reg = null, shown = false, busy = false;
-  var T = { ready: "نسخة جديدة جاهزة. اضغط تحديث الآن لتفعيلها.", current: "أنت على آخر نسخة.", offline: "لا يوجد اتصال بالإنترنت الآن.", error: "تعذر التحقق من التحديث. حاول لاحقًا.", unsupported: "هذا المتصفح أو العنوان لا يدعم التحديث التلقائي.", loading: "جارٍ تنزيل النسخة الجديدة..." };
-  function reloadWhenReady() {
+  var reg = null, shown = false, busy = false, memAttempts = 0, memDismissed = "";
+  var DISMISS_KEY = "asfar_update_dismissed_v1", ATT_KEY = "asfar_update_attempts_v1";
+  var T = { ready: "نسخة جديدة جاهزة. اضغط تحديث الآن لتفعيلها.", current: "أنت على آخر نسخة.", offline: "لا يوجد اتصال بالإنترنت الآن.", error: "تعذر التحقق من التحديث. حاول لاحقًا.", failed: "تعذّر تفعيل النسخة الجديدة. أغلق التطبيق وافتحه من جديد؛ إن تكرّر الأمر أخبرنا.", unsupported: "هذا المتصفح أو العنوان لا يدعم التحديث التلقائي.", loading: "جارٍ تنزيل النسخة الجديدة..." };
+  function store(k, v) { try { localStorage.setItem(k, v); return true; } catch (e) { return false; } }
+  function read(k) { try { return localStorage.getItem(k) || ""; } catch (e) { return ""; } }
+  function waitingVersion(w) {
+    return new Promise(function (res) {
+      if (!w) return res("");
+      var tm = setTimeout(function () { cleanup(); res(""); }, 1500);
+      function cleanup() { clearTimeout(tm); navigator.serviceWorker.removeEventListener("message", onMsg); }
+      function onMsg(e) { if (e.data && e.data.type === "asfar-version") { cleanup(); res(String(e.data.version || "")); } }
+      navigator.serviceWorker.addEventListener("message", onMsg);
+      try { w.postMessage({ type: "GET_VERSION" }); } catch (err) { cleanup(); res(""); }
+    });
+  }
+  function dismissedFor(v) { return !!(v && (read(DISMISS_KEY) === v || memDismissed === v)); }
+  function getAttempts() { try { return Number(sessionStorage.getItem(ATT_KEY) || 0); } catch (e) { return memAttempts; } }
+  function bumpAttempts() { var n = getAttempts() + 1; memAttempts = n; try { sessionStorage.setItem(ATT_KEY, String(n)); } catch (e) {} return n; }
+  function clearAttempts() { memAttempts = 0; try { sessionStorage.removeItem(ATT_KEY); } catch (e) {} }
+  function failBar(parts) {
+    parts.t.textContent = T.failed;
+    parts.b.disabled = false; parts.b.textContent = "إعادة المحاولة";
+  }
+  function reloadWhenReady(parts) {
     var done = false;
-    navigator.serviceWorker.addEventListener("controllerchange", function () { if (!done) { done = true; location.reload(); } });
-    if (reg && reg.waiting) reg.waiting.postMessage({ type: "SKIP_WAITING" });
-    else location.reload();
-    setTimeout(function () { if (!done) location.reload(); }, 4000);
+    navigator.serviceWorker.addEventListener("controllerchange", function () { if (!done) { done = true; clearAttempts(); location.reload(); } });
+    if (reg && reg.waiting) {
+      var w = reg.waiting;
+      w.addEventListener("statechange", function () { if (w.state === "redundant" && !done) { done = true; failBar(parts); } });
+      w.postMessage({ type: "SKIP_WAITING" });
+    } else location.reload();
+    var n = bumpAttempts();
+    setTimeout(function () {
+      if (done) return;
+      done = true;
+      if (n < 2) location.reload();
+      else failBar(parts);
+    }, 5000);
   }
   function bar() {
     if (shown || !document.body) return;
-    shown = true;
-    var d = document.createElement("div");
-    d.id = "asfar-upd"; d.setAttribute("role", "status"); d.dir = "rtl";
-    var t = document.createElement("span"); t.textContent = "صدرت نسخة أحدث من أسفار.";
-    var b = document.createElement("button"); b.type = "button"; b.className = "asfar-upd-go"; b.textContent = "تحديث الآن";
-    b.addEventListener("click", function () { b.disabled = true; b.textContent = "جارٍ التحديث..."; reloadWhenReady(); });
-    var x = document.createElement("button"); x.type = "button"; x.className = "asfar-upd-later"; x.textContent = "لاحقًا";
-    x.addEventListener("click", function () { d.remove(); shown = false; });
-    d.append(t, b, x); document.body.append(d);
+    waitingVersion(reg && reg.waiting).then(function (v) {
+      if (shown || dismissedFor(v)) return;
+      shown = true;
+      var d = document.createElement("div");
+      d.id = "asfar-upd"; d.setAttribute("role", "status"); d.dir = "rtl"; d.setAttribute("data-native-events", "");
+      var t = document.createElement("span"); t.textContent = "صدرت نسخة أحدث من أسفار.";
+      var b = document.createElement("button"); b.type = "button"; b.className = "asfar-upd-go"; b.textContent = "تحديث الآن";
+      var x = document.createElement("button"); x.type = "button"; x.className = "asfar-upd-later"; x.textContent = "لاحقًا";
+      b.addEventListener("click", function () { b.disabled = true; b.textContent = "جارٍ التحديث..."; reloadWhenReady({ t: t, b: b }); });
+      x.addEventListener("click", function () { if (v) { if (!store(DISMISS_KEY, v)) memDismissed = v; } d.remove(); shown = false; });
+      d.append(t, b, x); document.body.append(d);
+    });
   }
   function check(onProgress) {
     if (!ok || !reg) return Promise.resolve({ state: "unsupported" });
@@ -36458,7 +36680,11 @@ body.p113-lib #p99-ov{bottom:calc(var(--ds-tab-h) + env(safe-area-inset-bottom,0
       return new Promise(function (res) {
         w.addEventListener("statechange", function () { if (w.state === "installed" || w.state === "redundant" || w.state === "activated") res(); });
         setTimeout(res, 90000);
-      }).then(function () { if (reg.waiting) { bar(); return { state: "ready" }; } return { state: "current" }; });
+      }).then(function () {
+        if (reg.waiting) { bar(); return { state: "ready" }; }
+        if (w.state === "redundant") return { state: "failed" };
+        return { state: "current" };
+      });
     }).catch(function () { return { state: "error" }; }).then(function (r) { busy = false; return r; });
   }
   window.asfarCheckUpdate = check;
@@ -36501,7 +36727,7 @@ body.p113-lib #p99-ov{bottom:calc(var(--ds-tab-h) + env(safe-area-inset-bottom,0
 #p130-lost button{font-family:inherit;min-height:40px;border:0;border-radius:12px;padding:6px 14px;font-weight:700;background:#fff;color:#7a1f16}
 </style>
 <script id="p130-safety">
-/* أسفار 0.10.5: data safety. Storage protection status, downloads manifest, missing-downloads check, one-tap re-download, backup reminder data. */
+/* أسفار 0.10.6: data safety. Storage protection status, downloads manifest, missing-downloads check, one-tap re-download, backup reminder data. */
 (function () {
   var MK = "asfar_downloads_manifest_v1", PK = "p130_persist_v1";
   var ctx = function () { return window.asfar39Context; };
@@ -36520,15 +36746,27 @@ body.p113-lib #p99-ov{bottom:calc(var(--ds-tab-h) + env(safe-area-inset-bottom,0
       req.onerror = function () { reject(req.error); };
     });
   }
+  /* 0.10.6: أصل كل عنصر في السجل — "local" رصده هذا الجهاز فعلًا، "imported" جاء من نسخة احتياطية/مزامنة (قائمة مرغوبة لا جرد مرصود). "فُقد" تُقال فقط عن local. */
   async function scan() {
     var rows = await listRows(); if (!rows) return null;
     var have = {}; rows.forEach(function (r) { have[r.id] = r; });
-    var m = readM(), missing = Object.keys(m.items).filter(function (id) { return !have[id]; }).map(function (id) { return Object.assign({ id: id }, m.items[id]); });
-    return { rows: rows, manifest: m, missing: missing };
+    var m = readM(), changed = false, now = Date.now();
+    Object.keys(m.items).forEach(function (id) {
+      var it = m.items[id];
+      if (have[id]) {
+        if (it.src !== "local") { it.src = "local"; changed = true; }
+        if (!it.seenAt) { it.seenAt = have[id].at || now; changed = true; }
+      } else if (!it.src) { it.src = "imported"; changed = true; }
+    });
+    if (changed) saveM(m);
+    var missing = Object.keys(m.items).filter(function (id) { return !have[id]; }).map(function (id) { return Object.assign({ id: id }, m.items[id]); });
+    var lost = missing.filter(function (x) { return x.src === "local"; });
+    var remote = missing.filter(function (x) { return x.src !== "local"; });
+    return { rows: rows, manifest: m, missing: missing, lost: lost, remote: remote };
   }
   function addToManifest(rows) {
-    var m = readM();
-    rows.forEach(function (r) { m.items[r.id] = { name: r.name, kind: r.kind, complete: r.complete, at: r.at || Date.now() }; });
+    var m = readM(), now = Date.now();
+    rows.forEach(function (r) { var prev = m.items[r.id] || {}; m.items[r.id] = { name: r.name, kind: r.kind, complete: r.complete, at: r.at || prev.at || now, src: "local", seenAt: now }; });
     saveM(m);
   }
   function hook() {
@@ -36539,7 +36777,12 @@ body.p113-lib #p99-ov{bottom:calc(var(--ds-tab-h) + env(safe-area-inset-bottom,0
     if (del) c.dbDeleteTranslation = async function (id) { var r = await del.apply(this, arguments); try { var m = readM(); delete m.items[String(id)]; saveM(m); } catch (e) {} return r; };
     if (rep) c.replaceDownloadedRecords = async function (records) {
       var r = await rep.apply(this, arguments);
-      try { var m = { v: 1, items: {} }; (records || []).forEach(function (x) { if (x && x.id != null) m.items[String(x.id)] = { name: nameOf(x), kind: kindOf(x.id, x), complete: !!x.complete, at: x.downloadedAt || Date.now() }; }); saveM(m); } catch (e) {}
+      try {
+        var old = readM(), m = { v: 2, items: {} };
+        (records || []).forEach(function (x) { if (x && x.id != null) m.items[String(x.id)] = { name: nameOf(x), kind: kindOf(x.id, x), complete: !!x.complete, at: x.downloadedAt || Date.now(), src: "imported", seenAt: 0 }; });
+        Object.keys(old.items).forEach(function (id) { if (!m.items[id]) m.items[id] = old.items[id]; });
+        saveM(m);
+      } catch (e) {}
       return r;
     };
     return true;
@@ -36562,17 +36805,26 @@ body.p113-lib #p99-ov{bottom:calc(var(--ds-tab-h) + env(safe-area-inset-bottom,0
   var card;
   async function render() {
     if (!card) return;
-    var st = await persistState(false), sc = await scan().catch(function () { return null; });
+    var st = await persistState(false), sc = await scan().then(function (x) { return x; }, function (e) { return { error: String((e && e.message) || e || "") }; });
     var h = '<h3>حماية بياناتك على هذا الجهاز</h3>';
     h += '<div class="p130-state"><span class="p130-dot ' + (st.persisted ? "ok" : "bad") + '"></span><span>' + (!st.supported ? "هذا المتصفح لا يدعم طلب حماية التخزين. خذ نسخة احتياطية بانتظام." : st.persisted ? "التخزين محمي: المتصفح لن يمسح بيانات أسفار تلقائيًا عند ضيق المساحة." : "التخزين غير محمي بعد. قد يمسح المتصفح بيانات الموقع عند ضيق المساحة، والتنزيلات أول ما يُمسح.") + (st.quota ? " المستخدم " + mb(st.usage) + " م.ب من " + mb(st.quota) + " م.ب." : "") + '</span></div>';
     if (st.supported && !st.persisted) h += '<div class="p130-row"><button type="button" class="neu-btn-sm" data-p130="persist">اطلب حماية التخزين الآن</button></div>';
-    if (sc) {
-      var total = Object.keys(sc.manifest.items).length, have = sc.rows.length, lost = sc.missing.length;
-      h += '<div class="p130-state"><span class="p130-dot ' + (lost ? "bad" : "ok") + '"></span><span>سجل التنزيلات: ' + total + " مسجّل، " + have + " موجود" + (lost ? "، " + lost + " مفقود." : ". لا يوجد مفقود.") + "</span></div>";
+    if (sc && sc.error) {
+      h += '<div class="p130-state"><span class="p130-dot bad"></span><span>تعذّرت قراءة مكتبة التنزيلات للتحقق منها' + (sc.error ? " (" + esc(sc.error) + ")" : "") + '. العدّادات قد تكون غير مكتملة الآن.</span></div>';
+    }
+    if (sc && !sc.error) {
+      var total = Object.keys(sc.manifest.items).length, have = sc.rows.length, lost = sc.lost.length, remote = sc.remote.length;
+      h += '<div class="p130-state"><span class="p130-dot ' + (lost ? "bad" : "ok") + '"></span><span>سجل التنزيلات: ' + total + " مسجّل، " + have + " موجود على هذا الجهاز" + (lost ? "، " + lost + " فُقد من هذا الجهاز بعد أن كان موجودًا." : ". لا يوجد مفقود مما رصده هذا الجهاز.") + "</span></div>";
       if (lost) {
-        h += '<ul class="p130-list">' + sc.missing.slice(0, 30).map(function (x) { return "<li>" + esc(x.name || x.id) + " <small>(" + (kindAr[x.kind] || "تنزيل") + ")</small></li>"; }).join("") + "</ul>";
-        h += '<div class="p130-row"><button type="button" class="neu-btn-accent" data-p130="redownload">إعادة تنزيل ما فُقد بضغطة واحدة</button><button type="button" class="neu-btn-sm" data-p130="forget">تجاهل المفقود</button></div>';
-        h += '<p class="text-xs neu-muted">الترجمات تُعاد تلقائيًا. التفاسير والنصوص اليهودية والكنسية تُنزَّل من صفحاتها (نعرض لك أسماءها أعلاه).</p>';
+        h += '<ul class="p130-list">' + sc.lost.slice(0, 30).map(function (x) { return "<li>" + esc(x.name || x.id) + " <small>(" + (kindAr[x.kind] || "تنزيل") + " — فُقد من هذا الجهاز)</small></li>"; }).join("") + "</ul>";
+      }
+      if (remote) {
+        h += '<div class="p130-state"><span class="p130-dot ok"></span><span>' + remote + " عنصر موجود في نسختك الاحتياطية وليس على هذا الجهاز — لم يُرصد فقدانه هنا، ويمكن تنزيله متى شئت.</span></div>";
+        h += '<ul class="p130-list">' + sc.remote.slice(0, 30).map(function (x) { return "<li>" + esc(x.name || x.id) + " <small>(" + (kindAr[x.kind] || "تنزيل") + " — في النسخة الاحتياطية)</small></li>"; }).join("") + "</ul>";
+      }
+      if (lost || remote) {
+        h += '<div class="p130-row"><button type="button" class="neu-btn-accent" data-p130="redownload">تنزيل كل ما ليس على هذا الجهاز بضغطة واحدة</button><button type="button" class="neu-btn-sm" data-p130="forget">إزالة غير الموجود من السجل</button></div>';
+        h += '<p class="text-xs neu-muted">الترجمات تُنزَّل تلقائيًا. التفاسير والنصوص اليهودية والكنسية تُنزَّل من صفحاتها (نعرض لك أسماءها أعلاه).</p>';
       }
     }
     var last = Number(localStorage.getItem("asfar_backup_last_v1") || 0);
@@ -36616,10 +36868,10 @@ body.p113-lib #p99-ov{bottom:calc(var(--ds-tab-h) + env(safe-area-inset-bottom,0
     await persistState(true);
     var sc = await scan().catch(function () { return null; });
     if (!sc) return;
-    if (sc.missing.length && !shownLost && !$("p130-lost")) {
+    if (sc.lost && sc.lost.length && !shownLost && !$("p130-lost")) {
       shownLost = true;
       var d = document.createElement("div"); d.id = "p130-lost"; d.setAttribute("role", "alert"); d.dir = "rtl";
-      d.innerHTML = "<span>فُقد " + sc.missing.length + " من التنزيلات المسجّلة على هذا الجهاز.</span>";
+      d.innerHTML = "<span>فُقد " + sc.lost.length + " من التنزيلات التي كان هذا الجهاز قد رصد وجودها.</span>";
       var go = document.createElement("button"); go.type = "button"; go.textContent = "عرض وإعادة التنزيل";
       go.addEventListener("click", function () { d.remove(); try { ctx().setPage("database"); } catch (e) {} setTimeout(function () { mount(); render(); }, 200); });
       var x = document.createElement("button"); x.type = "button"; x.textContent = "إغلاق"; x.addEventListener("click", function () { d.remove(); });
@@ -37337,7 +37589,7 @@ window.__p18Toast=function(m){
   function sync(){var c=window.asfar39Context;if(!c||!c.state)return;
     try{if(c.verseNotes)set("menu-notes-count",Object.keys(c.verseNotes).length);}catch(e){}
     try{if(c.state.saved&&c.state.saved.items)set("menu-saved-count",c.state.saved.items.length);}catch(e){}
-    try{if(c.state.downloadedVersions)set("menu-download-count",c.state.downloadedVersions.length);}catch(e){}
+    try{if(c.state.downloadedVersions)set("menu-download-count",c.state.downloadsReadError?"!":c.state.downloadedVersions.length);}catch(e){}
   }
   window.__p19SyncCounters=sync;
   setInterval(sync,500);
