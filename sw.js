@@ -1,34 +1,73 @@
-/* أسفار service worker 0.9.9.
-   Online: the page always comes from the network (revalidated, never from the browser's own HTTP cache) and replaces the saved copy.
-   Offline (or network slower than 8 s): the last saved copy, which is the newest version that was ever opened online.
-   Every copy of the page is saved under one key (the app root), whatever address it was opened from, so an old copy can never be served by another address.
-   Only same-origin GET requests are handled; API / font / video requests go straight to the network. */
-const CACHE = "asfar-v0.9.9";
+/* أسفار service worker 0.10.5.
+   Opens offline, always: the install step saves the app page itself (the root address) and fails loudly if it cannot,
+   so a half-installed copy never takes over. Every release has its own cache name; older caches are removed on activation.
+   Pages: cache first (opens at once, also with no connection). In the background the server copy is compared with the saved one;
+   if it differs it is saved and the open page is told, so it can offer an update. The page never waits for the network.
+   A new release (a changed sw.js) installs next to the running one and waits; the page shows an update bar and the user applies it.
+   Only same-origin GET requests are handled. API, font and video requests go straight to the network. */
+const VERSION = "0.10.5";
+const CACHE = "asfar-v" + VERSION;
 const ROOT = new URL("./", self.registration.scope).href;
-const CORE = [ROOT, "./manifest.webmanifest", "./icon-192.png", "./icon-512.png", "./icon-maskable-512.png"];
+const CORE = ["./manifest.webmanifest", "./icon-192.png", "./icon-512.png", "./icon-maskable-512.png"];
 const keyOf = (r) => (r.mode === "navigate" ? ROOT : r.url);
+
 self.addEventListener("install", (e) => {
-  e.waitUntil(caches.open(CACHE).then((c) => Promise.all(CORE.map((u) => fetch(u, { cache: "reload" }).then((res) => (res.ok ? c.put(u, res) : null)).catch(() => {})))));
-  self.skipWaiting();
+  e.waitUntil((async () => {
+    const c = await caches.open(CACHE);
+    const page = await fetch(ROOT, { cache: "reload", credentials: "same-origin" });
+    if (!page || !page.ok) throw new Error("page not saved: " + (page && page.status));
+    await c.put(ROOT, page);
+    await Promise.all(CORE.map((u) => fetch(u, { cache: "reload" }).then((res) => (res.ok ? c.put(u, res) : null)).catch(() => {})));
+    /* First install on this device: take over at once. Later releases wait for the user's tap. */
+    if (!self.registration.active) self.skipWaiting();
+  })());
 });
+
 self.addEventListener("activate", (e) => {
-  e.waitUntil(caches.keys().then((ks) => Promise.all(ks.filter((k) => k !== CACHE).map((k) => caches.delete(k)))).then(() => self.clients.claim()));
+  e.waitUntil(caches.keys().then((ks) => Promise.all(ks.filter((k) => k !== CACHE && k.startsWith("asfar-v")).map((k) => caches.delete(k)))).then(() => self.clients.claim()));
 });
-async function latest(r) {
-  const c = await caches.open(CACHE), key = keyOf(r), nav = r.mode === "navigate";
-  const ctl = new AbortController(), timer = nav ? setTimeout(() => ctl.abort(), 8000) : null;
+
+self.addEventListener("message", (e) => {
+  const d = e.data || {};
+  if (d.type === "SKIP_WAITING") self.skipWaiting();
+  else if (d.type === "GET_VERSION" && e.source) e.source.postMessage({ type: "asfar-version", version: VERSION });
+});
+
+const tell = () => self.clients.matchAll({ type: "window" }).then((cs) => cs.forEach((c) => c.postMessage({ type: "asfar-update" })));
+
+/* Background check of the page: save and announce it only when the server copy really differs from the saved one. */
+async function refreshPage(c) {
   try {
-    const res = await fetch(r.url, { cache: "no-cache", credentials: "same-origin", signal: ctl.signal });
-    if (res && res.ok) await c.put(key, res.clone());
-    return res;
-  } catch (err) {
-    const hit = await c.match(key);
-    if (hit) return hit;
-    throw err;
-  } finally { if (timer) clearTimeout(timer); }
+    const res = await fetch(ROOT, { cache: "no-cache", credentials: "same-origin" });
+    if (!res || !res.ok) return;
+    const old = await c.match(ROOT);
+    const sig = (r) => [r.headers.get("etag") || "", r.headers.get("last-modified") || "", r.headers.get("content-length") || ""].join("|");
+    if (old && sig(old) !== "||" && sig(old) === sig(res)) return;
+    await c.put(ROOT, res.clone());
+    if (old) await tell();
+  } catch (err) { /* offline: nothing to do */ }
 }
+
+async function pageFirst(e) {
+  const c = await caches.open(CACHE);
+  const hit = (await c.match(ROOT)) || (await caches.match(ROOT));
+  if (hit) { e.waitUntil(refreshPage(c)); return hit; }
+  const res = await fetch(e.request);
+  if (res && res.ok) c.put(ROOT, res.clone()).catch(() => {});
+  return res;
+}
+
+async function assetFirst(e) {
+  const c = await caches.open(CACHE);
+  const hit = await c.match(e.request);
+  if (hit) return hit;
+  return fetch(e.request);
+}
+
 self.addEventListener("fetch", (e) => {
-  const r = e.request;
-  if (r.method !== "GET" || new URL(r.url).origin !== location.origin) return;
-  e.respondWith(latest(r));
+  const r = e.request, u = new URL(r.url);
+  if (r.method !== "GET" || u.origin !== location.origin) return;
+  if (u.pathname.includes("/ocr/")) return;
+  if (r.mode === "navigate") return e.respondWith(pageFirst(e));
+  if (CORE.some((x) => new URL(x, ROOT).href === r.url) || u.href === new URL("./index.html", ROOT).href) return e.respondWith(assetFirst(e));
 });
