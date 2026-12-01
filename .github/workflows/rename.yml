@@ -1,0 +1,22 @@
+name: rename-uploads
+on:
+  push:
+    paths:
+      - '.github/workflows/rename.yml'
+permissions:
+  contents: write
+jobs:
+  go:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          git mv -f 4-index.html index.html
+          git mv -f 3-sw.js sw.js
+          git mv -f 2-index.backup-0.10.8.html index.backup-0.10.8.html
+          git mv -f 1-sw.backup-0.10.8.js sw.backup-0.10.8.js
+          git rm -q .github/workflows/rename.yml
+          git config user.name "github-actions"
+          git config user.email "actions@users.noreply.github.com"
+          git commit -m "Asfar 0.11.0: rename uploaded files"
+          git push
