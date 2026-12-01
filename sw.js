@@ -1,11 +1,11 @@
-/* أسفار service worker 0.10.6.
+/* أسفار service worker 0.10.8.
    Opens offline, always: the install step saves the app page itself (the root address) and fails loudly if it cannot,
    so a half-installed copy never takes over. Every release has its own cache name; older caches are removed on activation.
    Pages: cache first (opens at once, also with no connection). In the background the server copy is compared with the saved one;
    if it differs it is saved and the open page is told, so it can offer an update. The page never waits for the network.
    A new release (a changed sw.js) installs next to the running one and waits; the page shows an update bar and the user applies it.
    Only same-origin GET requests are handled. API, font and video requests go straight to the network. */
-const VERSION = "0.10.7";
+const VERSION = "0.10.8";
 const CACHE = "asfar-v" + VERSION;
 const ROOT = new URL("./", self.registration.scope).href;
 const CORE = ["./manifest.webmanifest", "./icon-192.png", "./icon-512.png", "./icon-maskable-512.png"];
