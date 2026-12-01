@@ -5,7 +5,7 @@
    if it differs it is saved and the open page is told, so it can offer an update. The page never waits for the network.
    A new release (a changed sw.js) installs next to the running one and waits; the page shows an update bar and the user applies it.
    Only same-origin GET requests are handled. API, font and video requests go straight to the network. */
-const VERSION = "0.10.6";
+const VERSION = "0.10.7";
 const CACHE = "asfar-v" + VERSION;
 const ROOT = new URL("./", self.registration.scope).href;
 const CORE = ["./manifest.webmanifest", "./icon-192.png", "./icon-512.png", "./icon-maskable-512.png"];
