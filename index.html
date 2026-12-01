@@ -2,6 +2,210 @@
 <html lang="ar" dir="rtl">
   <head>
     <meta charset="UTF-8" />
+<script id="p131-early">
+/* أسفار 0.10.8 — يعمل قبل أي كود آخر.
+   (١) حارس IndexedDB: قواعد البيانات ذات الإصدار الثابت (الأصول، الحديث، التفسير، الروايات، المقاطع الصوتية، مساحات العمل)
+       كان الاستيراد القديم يرفع رقم إصدارها فيفشل التطبيق في فتحها (VersionError) وتختفي التنزيلات.
+       هنا تُصلَح تلقائيًا مع الحفاظ على بياناتها، وأي فتح لها من التطبيق ينتظر انتهاء الفحص (أجزاء من الثانية عادةً).
+   (٢) تفعيل التحديث المنتظر فورًا عند فتح التطبيق بدل عرض النسخة القديمة. */
+(function () {
+  "use strict";
+  var idb = window.indexedDB;
+  if (!idb) return;
+  var FIXED = {
+    "asfar_orig_v1": { v: 1, s: { books: null, lex: null, meta: null } },
+    "asfar_hadith_v1": { v: 1, s: { b: null } },
+    "asfar_qtafsir_v1": { v: 1, s: { s: null } },
+    "asfar94": { v: 1, s: { s: null } },
+    "asfar_voice43": { v: 1, s: { clips: { keyPath: "id" } } },
+    "asfar_workspaces_v1": { v: 1, s: { kv: null } }
+  };
+  var TMP = "asfar_repair_tmp_v1";
+  var realOpen = idb.open.bind(idb), realDel = idb.deleteDatabase.bind(idb);
+  function mk(db, spec) { for (var n in spec.s) if (!db.objectStoreNames.contains(n)) { if (spec.s[n]) db.createObjectStore(n, spec.s[n]); else db.createObjectStore(n); } }
+  function healthy(db, spec) { if (db.version !== spec.v) return false; for (var n in spec.s) if (!db.objectStoreNames.contains(n)) return false; return true; }
+  function openPlain(name, spec) {
+    return new Promise(function (res, rej) {
+      var r = realOpen(name);
+      r.onupgradeneeded = function (e) { if (e.oldVersion === 0 && spec) mk(r.result, spec); };
+      r.onsuccess = function () { res(r.result); };
+      r.onerror = function () { rej(r.error); };
+    });
+  }
+  function openAt(name, spec) {
+    return new Promise(function (res, rej) {
+      var r = realOpen(name, spec.v);
+      r.onupgradeneeded = function () { mk(r.result, spec); };
+      r.onsuccess = function () { res(r.result); };
+      r.onerror = function () { rej(r.error); };
+    });
+  }
+  function readAll(db, spec) {
+    var out = {}, names = Object.keys(spec.s).filter(function (n) { return db.objectStoreNames.contains(n); });
+    if (!names.length) return Promise.resolve(out);
+    return new Promise(function (res, rej) {
+      var t = db.transaction(names, "readonly");
+      names.forEach(function (n) {
+        var arr = out[n] = [], c = t.objectStore(n).openCursor();
+        c.onsuccess = function () { var cur = c.result; if (cur) { arr.push([cur.primaryKey, cur.value]); cur.continue(); } };
+      });
+      t.oncomplete = function () { res(out); };
+      t.onerror = function () { rej(t.error); };
+      t.onabort = function () { rej(t.error || new Error("abort")); };
+    });
+  }
+  function writeAll(db, data) {
+    var names = Object.keys(data).filter(function (n) { return db.objectStoreNames.contains(n) && data[n].length; });
+    if (!names.length) return Promise.resolve();
+    return new Promise(function (res, rej) {
+      var t = db.transaction(names, "readwrite");
+      names.forEach(function (n) { var os = t.objectStore(n), inline = os.keyPath !== null; data[n].forEach(function (kv) { if (inline) os.put(kv[1]); else os.put(kv[1], kv[0]); }); });
+      t.oncomplete = function () { res(); };
+      t.onerror = function () { rej(t.error); };
+      t.onabort = function () { rej(t.error || new Error("abort")); };
+    });
+  }
+  function tmpDb() {
+    return new Promise(function (res, rej) {
+      var r = realOpen(TMP, 1);
+      r.onupgradeneeded = function () { if (!r.result.objectStoreNames.contains("d")) r.result.createObjectStore("d"); };
+      r.onsuccess = function () { res(r.result); };
+      r.onerror = function () { rej(r.error); };
+    });
+  }
+  function tmpOp(mode, fn) {
+    return tmpDb().then(function (db) {
+      return new Promise(function (res, rej) {
+        var t = db.transaction("d", mode), q = fn(t.objectStore("d"));
+        t.oncomplete = function () { db.close(); res(q && q.result); };
+        t.onerror = function () { db.close(); rej(t.error); };
+        t.onabort = function () { db.close(); rej(t.error || new Error("abort")); };
+      });
+    });
+  }
+  function delDb(name) {
+    return new Promise(function (res, rej) { var r = realDel(name); r.onsuccess = function () { res(); }; r.onerror = function () { rej(r.error); }; });
+  }
+  /* إصلاح قاعدة واحدة: نسخة أمان في قاعدة مؤقتة ← حذف ← إعادة إنشاء بالإصدار الصحيح ← إرجاع البيانات ← حذف نسخة الأمان. */
+  function repairOne(name) {
+    var spec = FIXED[name];
+    return openPlain(name, spec).then(function (db) {
+      if (healthy(db, spec)) { db.close(); return false; }
+      return readAll(db, spec).then(function (data) {
+        db.close();
+        return tmpOp("readwrite", function (s) { return s.put(data, name); })
+          .then(function () { return delDb(name); })
+          .then(function () { return openAt(name, spec); })
+          .then(function (db2) { return writeAll(db2, data).then(function () { db2.close(); }); })
+          .then(function () { return tmpOp("readwrite", function (s) { return s["delete"](name); }); })
+          .then(function () { return true; });
+      });
+    });
+  }
+  /* بقايا إصلاح انقطع (أُغلق التطبيق في منتصفه): تُعاد البيانات من نسخة الأمان. */
+  function resumePending() {
+    var has = idb.databases ? idb.databases().then(function (l) { return l.some(function (d) { return d.name === TMP; }); }, function () { return true; }) : Promise.resolve(true);
+    return has.then(function (yes) {
+      if (!yes) return;
+      return tmpOp("readonly", function (s) { return s.getAllKeys(); }).then(function (keys) {
+        return (keys || []).reduce(function (p, name) {
+          return p.then(function () {
+            if (!FIXED[name]) return tmpOp("readwrite", function (s) { return s["delete"](name); });
+            return tmpOp("readonly", function (s) { return s.get(name); }).then(function (data) {
+              return openPlain(name, FIXED[name]).then(function (db) {
+                if (!healthy(db, FIXED[name])) { db.close(); return delDb(name).then(function () { return openAt(name, FIXED[name]); }); }
+                return db;
+              }).then(function (db) { return writeAll(db, data || {}).then(function () { db.close(); }); })
+                .then(function () { return tmpOp("readwrite", function (s) { return s["delete"](name); }); });
+            });
+          });
+        }, Promise.resolve());
+      });
+    }).catch(function (e) { console.warn("asfar repair resume", e); });
+  }
+  var repaired = [];
+  var ready = resumePending().then(function () {
+    return Promise.all(Object.keys(FIXED).map(function (n) {
+      return repairOne(n).then(function (did) { if (did) repaired.push(n); }, function (e) { console.warn("asfar repair " + n, e); });
+    }));
+  }).then(function () { if (repaired.length) console.info("أسفار: تم إصلاح قواعد البيانات", repaired); });
+  var safety = new Promise(function (r) { setTimeout(r, 25000); });
+  var gate = Promise.race([ready, safety]).then(function () { gate.done = true; });
+
+  /* فتح مؤجل: يرجع كائنًا بنفس واجهة طلب الفتح، ويمرّر له أحداث الطلب الحقيقي بعد انتهاء الفحص. */
+  function deferred(args) {
+    var fake = { onsuccess: null, onerror: null, onupgradeneeded: null, onblocked: null, result: undefined, error: null, readyState: "pending", transaction: null, source: null, _l: {} };
+    fake.addEventListener = function (t, f) { (fake._l[t] = fake._l[t] || []).push(f); };
+    fake.removeEventListener = function (t, f) { var a = fake._l[t]; if (a) { var i = a.indexOf(f); if (i >= 0) a.splice(i, 1); } };
+    function fire(t, ev) {
+      var e = { type: t, target: fake, currentTarget: fake, oldVersion: ev && ev.oldVersion, newVersion: ev && ev.newVersion, preventDefault: function () { try { ev && ev.preventDefault && ev.preventDefault(); } catch (x) {} }, stopPropagation: function () {} };
+      var h = fake["on" + t];
+      if (typeof h === "function") { try { h.call(fake, e); } catch (x) { setTimeout(function () { throw x; }); } }
+      (fake._l[t] || []).slice().forEach(function (f) { try { f.call(fake, e); } catch (x) { setTimeout(function () { throw x; }); } });
+    }
+    gate.then(function () {
+      var r;
+      try { r = realOpen.apply(null, args); } catch (e) { fake.error = e; fake.readyState = "done"; fire("error", null); return; }
+      ["upgradeneeded", "success", "error", "blocked"].forEach(function (t) {
+        r.addEventListener(t, function (ev) {
+          try { fake.result = r.result; } catch (x) {}
+          try { fake.error = r.error; } catch (x) {}
+          fake.transaction = r.transaction; fake.readyState = r.readyState;
+          fire(t, ev);
+        });
+      });
+    });
+    return fake;
+  }
+  idb.open = function (name) {
+    if (!gate.done && Object.prototype.hasOwnProperty.call(FIXED, name)) return deferred(arguments);
+    return realOpen.apply(null, arguments);
+  };
+
+  /* أدوات للاستيراد: لا رفع لإصدار قاعدة ثابتة أبدًا، وانتظار محدود مع رسالة واضحة إن كانت القاعدة مشغولة في تبويب آخر. */
+  window.asfarIdbGuard = {
+    FIXED: FIXED,
+    ready: gate,
+    repaired: repaired,
+    openForImport: function (name) {
+      if (FIXED[name]) return gate.then(function () { return openPlain(name, FIXED[name]); });
+      return new Promise(function (res, rej) { var r = realOpen(name); r.onsuccess = function () { res(r.result); }; r.onerror = function () { rej(r.error); }; });
+    },
+    ensureStore: function (db, name, s) {
+      if (db.objectStoreNames.contains(s.sn)) return Promise.resolve(db);
+      if (FIXED[name]) return Promise.resolve(null);
+      var ver = db.version + 1; db.close();
+      return new Promise(function (res, rej) {
+        var tm = 0, r = realOpen(name, ver);
+        r.onupgradeneeded = function () {
+          var d = r.result; if (d.objectStoreNames.contains(s.sn)) return;
+          var opt = {}; if (s.kp !== null && s.kp !== undefined) opt.keyPath = s.kp; if (s.ai) opt.autoIncrement = true;
+          var os = d.createObjectStore(s.sn, opt);
+          (s.idx || []).forEach(function (i) { try { os.createIndex(i.name, i.kp, { unique: !!i.u, multiEntry: !!i.m }); } catch (e) {} });
+        };
+        r.onsuccess = function () { clearTimeout(tm); res(r.result); };
+        r.onerror = function () { clearTimeout(tm); rej(r.error); };
+        r.onblocked = function () { tm = setTimeout(function () { rej(new Error("قاعدة البيانات «" + name + "» مفتوحة في تبويب أو نافذة أخرى من أسفار. أغلق النسخ الأخرى ثم أعد الاستيراد.")); }, 8000); };
+      });
+    }
+  };
+
+  /* (٢) نسخة جديدة منتظرة عند الفتح ← تُفعَّل فورًا ويُعاد التحميل مرة واحدة. */
+  try {
+    if ("serviceWorker" in navigator && navigator.serviceWorker.controller) {
+      var KEY = "asfar_sw_early_reload_v1";
+      navigator.serviceWorker.getRegistration().then(function (reg) {
+        if (!reg || !reg.waiting) return;
+        var last = Number(sessionStorage.getItem(KEY) || 0);
+        if (Date.now() - last < 20000) return;
+        sessionStorage.setItem(KEY, String(Date.now()));
+        navigator.serviceWorker.addEventListener("controllerchange", function () { location.reload(); }, { once: true });
+        reg.waiting.postMessage({ type: "SKIP_WAITING" });
+      }).catch(function () {});
+    }
+  } catch (e) {}
+})();
+</script>
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>أسفار 0.10.8 — مقارنة وقراءة ترجمات الكتاب المقدس</title>
 
@@ -4500,41 +4704,7 @@ n/* Compact download category headers and reliable hidden state. */
 #lex22-cards{min-width:0}#lex22-cards article{min-width:0;max-width:100%;overflow-wrap:anywhere;display:grid;grid-template-columns:minmax(0,1fr) auto;gap:6px 12px;padding:16px}#lex22-cards article>h3,#lex22-cards article>p,#lex22-cards article>pre{grid-column:1;min-width:0;overflow-wrap:anywhere}#downloads-linguistic-panel{min-width:0;max-width:100%;overflow:hidden}#lex22-cards article pre{white-space:pre-wrap;overflow-wrap:anywhere;max-width:100%;font-size:10px;line-height:1.7}#lex22-cards article>div{grid-column:2;grid-row:1/5;align-self:center}
 #church-catalog .jewish-edition-row,#jewish-download-list .jewish-edition-row{padding:12px 0;border-top:1px solid var(--border-soft)}
 @media(max-width:420px){#lex22-cards article{gap:6px}.jewish-edition-details{overflow-wrap:anywhere}}
-</style><link rel="manifest" href="./manifest.webmanifest"><link rel="apple-touch-icon" href="./icon-192.png"><meta name="mobile-web-app-capable" content="yes"><script>/* 0.10.8: retained connections and transactions, loaded before application scripts. */
-(()=>{
-'use strict';
-window.asfarRecoveryBlocked=true;
-const cache=new Map();
-for(const n of ['put','add','delete','clear']){const original=IDBObjectStore.prototype[n];IDBObjectStore.prototype[n]=function(...args){try{return original.apply(this,args);}catch(e){try{this.transaction.abort();}catch{}throw e;}};}
-
-const err=(m)=>new Error(m);
-const tx=(db,names,mode,action)=>new Promise((resolve,reject)=>{
- let t,output,enqueueError;try{t=db.transaction(names,mode);}catch(e){reject(e);return;}
- t.oncomplete=()=>resolve(output instanceof IDBRequest?output.result:output);
- t.onerror=()=>{};
- t.onabort=()=>reject(enqueueError||t.error||err('أُلغيت معاملة قاعدة البيانات'));
- try{output=action(t);}catch(e){enqueueError=e;try{t.abort();}catch{reject(e);}}
-});
-const get=async(name,version,upgrade)=>{
- let p=cache.get(name);
- if(p){try{const d=await p;const first=d.objectStoreNames[0];if(first)d.transaction(first,'readonly');else throw err('empty');return d;}catch{cache.delete(name);}}
- p=new Promise((resolve,reject)=>{
- let cancelled=false;const r=indexedDB.open(name);const timeout=setTimeout(()=>{cancelled=true;reject(err('قاعدة مشغولة: '+name+'، أغلق نوافذ أسفار الأخرى'));},8000);
- r.onupgradeneeded=()=>{try{upgrade?.(r.result);}catch(e){r.transaction.abort();}};
- r.onerror=()=>{clearTimeout(timeout);cache.delete(name);reject(r.error);};
- r.onblocked=()=>{};
- r.onsuccess=()=>{clearTimeout(timeout);const d=r.result;if(cancelled){d.close();return;}
- const finish=db=>{db.onversionchange=()=>{db.close();cache.delete(name);};db.onclose=()=>cache.delete(name);resolve(db);};
- if(version&&d.version<version){const v=version;d.close();const q=indexedDB.open(name,v);q.onupgradeneeded=()=>upgrade?.(q.result);q.onerror=()=>{cache.delete(name);reject(q.error);};q.onblocked=()=>{cancelled=true;reject(err('قاعدة مشغولة: '+name));};q.onsuccess=()=>{if(cancelled)q.result.close();else finish(q.result);};}else finish(d);
- };
- });cache.set(name,p);try{return await p;}catch(e){if(cache.get(name)===p)cache.delete(name);throw e;}
-};
-const close=name=>{const p=cache.get(name);cache.delete(name);p?.then(d=>d.close()).catch(()=>{});};
-window.asfarSafeDb={get,tx,close,closeAll:()=>[...cache.keys()].forEach(close)};
-window.asfarRecoveryPending=async()=>{if(!indexedDB.databases) return true;const list=await indexedDB.databases();if(!list.some(d=>d.name==='asfar-recovery-v108'))return false;const d=await get('asfar-recovery-v108');return !!(await tx(d,'meta','readonly',t=>t.objectStore('meta').get('active')));};
-})();
-</script>
-<script>try{var __p=JSON.parse(localStorage.getItem("asfar_palette_v1")||"\"\"");if(["p2","p3","p4","p5"].indexOf(__p)<0)__p="p3";document.documentElement.setAttribute("data-palette",__p)}catch(e){document.documentElement.setAttribute("data-palette","p3")}try{if(!location.hash){var __h=sessionStorage.getItem("asfar_last_hash_v1");if(__h&&/^#[\w%\/-]+$/.test(__h))history.replaceState(null,"",__h)}}catch(e){}</script><meta name="theme-color" content="#5b6be8"><meta name="application-name" content="أسفار"><meta name="apple-mobile-web-app-title" content="أسفار"><meta name="apple-mobile-web-app-capable" content="yes"><link rel="icon" type="image/png" href="data:image/png;base64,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"><link rel="apple-touch-icon" sizes="180x180" href="data:image/png;base64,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"><link rel="manifest" href="data:application/manifest+json;base64,eyJuYW1lIjogItij2LPZgdin2LEiLCAic2hvcnRfbmFtZSI6ICLYo9iz2YHYp9ixIiwgImRpc3BsYXkiOiAic3RhbmRhbG9uZSIsICJsYW5nIjogImFyIiwgImRpciI6ICJydGwiLCAiYmFja2dyb3VuZF9jb2xvciI6ICIjZTZlOWVmIiwgInRoZW1lX2NvbG9yIjogIiM1YjZiZTgiLCAiaWNvbnMiOiBbeyJzcmMiOiAiZGF0YTppbWFnZS9wbmc7YmFzZTY0LGlWQk9SdzBLR2dvQUFBQU5TVWhFVWdBQUFNQUFBQURBQ0FJQUFBRGR2dnRRQUFBT1NFbEVRVlI0bk8zYy9ZOFYxMzNIOGMvM25KbTVUL3ZBc3NDeXk1T0JlREZnRzRqYzJFNXNVeHVuaXVPb1NVaFUxM1ZVcTFWU0pUL1ZQL1MvYUpXZktxdFZVcVdxa0JORmNtVlZTdVhLY2YzUTFyWGFtQnJLSnRqWUdQQ3lzT1podlUvM3p0TTUzLzR3ZHlraDl5N0tubnRuTHV6M0pYN2JpKzR3ODU0elo4N01RbFBUTXhCaXBWVFJHeUJ1YlJLUWNDSUJDU2NTa0hBaUFRa25FcEJ3SWdFSkp4S1FjQ0lCQ1NjU2tIQWlBUWtuRXBCd0lnRUpKeEtRY0NJQkNTY1NrSEFpQVFrbkVwQndJZ0VKSnhLUWNDSUJDU2NTa0hBaUFRa25FcEJ3SWdFSkp4S1FjQ0lCQ1NjU2tIQWlBUWtuRXBCd0lnRUpKeEtRY0NJQkNTZGUwUnZRQWpPWUFZQ28rU2ZuYjdmMnh1L05Oa21wQWpibWhyM1JhM29vSUFiWVFpbVVBbWdOSWlRcDRnUW1CZWU0R1lHSGFnMWhCR09hQjR3WldxTlVRaFFpVHZQYkVnSzBSaERBOThBTVl4QW5zQmFrMERzaDlVcEExa0pybEt1SVlweWQ1SStuN05SRnZqTEQ4NHNjeDdBMnA4MGdRclZDZDI2blJ6NnZCL3NwamdFZ0NEQTd4ei83dWZuZ0k2NDNtUFBLT1R1WCttbzB2SlkyYmFUTm8yclRLRlhLemJoVmI4dytxUEQvWkpNWlJLaVVNYmVBbzhmTmY3OXJ6MDdhTUFRRFJOQUtvRnhQT010SUVtemFTTi8rbHI5cGhBQ2NuK1lmSEVtbUxyTHZRK1c0S1F5QVlTeVlRVUNwakRzMnE4OGRVSis5Ui9mM29SRTJkMTJ4Q2c3SVdnUUJ3SGpyRithVk44MkZhYzVPdTJ1blYyNm4rL1cwd3NJaXRteWl2L2hld01CZlBSOVBYdUJhTmIrQjhIclhFckVXVVF5MkdCMmhMeDdVRDk2bkFjUnh3VU5Sa1pjd2ExR3Q0T0lsL3NsTDZZbVQxdmRRcXpibmpJVWNxbXRTZzFvTkg1Mno3MDRZTU01OGJBY0h5SmhpTnViNlU2aGNBaEV1WGVGLytHbDY5TGo5dzY5NUc5WlRvMUZrUTRWOXM3R29Wbkh5QS92OXYwa21UdHBhRmI0UGE0c1pjbjVUZG5VNCt6R2ZtV1NpSHRvcWErSDdxRlp4NHFUOS90OG03MzlvcXhXWTRzNjNZZ0t5Rm4xVm5EaHBuLy83Wkg2aGVYWG9rWVBVeEZDS0Z1cThXR2VsS05mN3dKdkpNcXBWTVRmUHovOG9PZkdlTGVyeWlrSUNzaGFWTXQ3LzBQN3dTSkttQ0lJaVQ2RGxYVnVENlVIR0lnaVFwUGpCa2VUVWFWc3BGOU5RM2dFeEkvQngrU3IvOElVMGpKdVhMYkV5MmVVc2p2RjNMNlNYWnpqd0M4aTlpRWswNGNjdnBWZG51RmJEOGpQVGJxKzlFbURkeGhnaWRQdjZ0dndvYUMxS0pWeVo0Wis4bEg3dldiK2JHOUphcmdGbFYrNDMzemJIZjJscjFlWHF5WTVLa2lBMXNMYUxhM2VsRW1YcnZDdVFyWlZIVWJjMmpnaEtrYWZoKzgzV1d6SUcxUXFPVGRpMzN6RVAzNjhYNjduZWxPVWFrTmFZVzhBcmI1amxqNWtpTkNJb3dzZ0cyakpLYXdhcEZIVGhMR2RvRCsrZXNKTlQ3UC8yZ3o4UmtnU2J4MmovM2RxazZQaGFKd0ZSakpsWm5yekEwNSt3WlZSS2JSdGlodS9obFRmTS9yM0s5eW5QQzFsK0FXWER6OXZ2bUtucDVSYmxpTkNJTUw1REhYcEVqVy9YMVFxVWd1ckNBakF6U2lWY3ZoSi9kSTZEWUVVQnBkZzhTdC84aWg5RlhiblVXc3ZXb3Q3QSs2Zk5xLzltM3o5dHk2WFcyOG1NSU1EVVJYN25mKzN2UHBqcklKUmZRRW9oVHZET2NhTlUyNk5GaEViSXYzZlFPL3lrcHhXaUdHR1VmYmdMQXhBalNwQ2tLei8yV1VOekN4eDNKNkRzS3p3UEIrN1c5KzdXTC80c2ZlWE50Rkp1UGNBd2d4U09Ick5mdUUvZmhwZXc3QlE1ZjRIUFRyYTlXVkFLOVFZZS9ZTDNCNy92TlVKRXR2bjZSSmVPRFRPMDgrc1oyZE82cnI3bXdZeDZBMHJocWE5NlNZclgzekxWU292eE83dTlQVE5wTDB6ejJDakZjVTZQeVhKcWxSbWV4dGxKVzY5RDZ4WWZJRUlZWWNjMitzYVRYaGcyWDc0Um1Xek1Ea044OHl2ZTlxMFV0aG53dEVhOWpqT1QxdFA1M2MvbmQ1U0k2Tno1NWY1ZEJIenBVYTlVUW1xTGY4amNhNGlRV3BSSytOS2ozakw3aG9HUHA1aHkzSDA1QlVTRUpPR1pUNW1veFh3bXU2TVpIYUZkTzFVWVFjdlkwNHBXQ0NQcytvemFPRUpKMHZvY0k4TE1wNXlrbkZ0QytRV1VHalRDMXN0dTJVODNqMUs1b1BYNFcwWDJGR2p6UmtwTmk0Q1lvUWlOa0ZPSE80UGZWbjRCR1lzNGFYdG1XTXNEL2FSMU4rNjNiaU1NclRBNFFMYk5paERSMG11dmVXMVJmbGNMdGpDbTdZSmJkcHVtWk81ek0wclJjcXRXaERTRnRaMWYyR3k3UFRsOWo3aE5TVURDaVFRa25FaEF3b2tFSkp4SVFNS0pCQ1NjU0VEQ2lRUWtuRWhBd29rRUpKeElRTUtKQkNTY1NFRENpUVFrbkVoQXdva0VKSnhJUU1LSkJDU2NTRURDaVFRa25FaEF3b2tFSkp4SVFNS0pCQ1NjU0VEQ2lRUWtuRWhBd29rRUpKeElRTUtKQkNTY1NFRENpUVFrbkVoQXdva0VKSnhJUU1LSkJDU2NTRURDaVFRa25FaEF3b2tFSkp4SVFNS0pCQ1NjU0VEQ2lRUWtuRWhBd29rRUpKeElRTUtKQkNTY1NFRENpUVFrbkVoQXdva0VKSnhJUU1LSkJDU2NTRURDaVFRa25FaEF3b2tFSkp4SVFNS0pCQ1NjU0VEQ1NVNEJNYUFVUEEvZzFoOGdRaHpEMmpZL0ZrdU01U2dDVVpzZk16d1BTb0h6MnBGNWpVQU1wUkQ0N2ZxQklwcWRZMnZiN3hvQkVNRmF6TTZ4VXExM0V6T0NnRlNPMTVXY3Zzb3lBaDk5ZldSTWkwU1k0ZnM0ZTU0WDZsQ3FiV1NyWERhS0w5Wng3ano3WG9zeGhnakdvcjhQUVFCcmM5cXEvRVlnclRFODFQYTg4WDFNZjhJVEowMjVsTjgvL3RaaUxjb2xuUGlWbWI3RXZ0LzJJclZ1aVBUdE53SUJzQmJiTmhGUjYya1FNNVRHeTYrWmhVWDRualIwSTJzUmVGaFl4TCs4YnBSdVV3OURLV3piclBMY2V6a0ZSSVEweGRaTmFxQVBwdFZFaHhtbEFPY3Y4cEVYRTYzZyt6QTJ2NWxnTDJPR3NmQjlLSVVqTHlibkwzSXBhSHY5R3VqRGxqRkswL3lta2w0K1gwT0VKTVdHZGJSam0zcDN3bFlyTFhhQnRhaFc4SXRqTmsyVFB6cnNEUTlSRk1NWVdHNTc3OVlqbUx2VE9rRVJmQTlCZ0Nzei9NSS9wdG11YXpuQUVDR0tzV2RjclIrbU1FYWJTWGJuNVJRUUFHWm9oYzhkME1jbWJMdmRuVFYwYk1KT1hrd2UvYnkrZDQ5YXU0YktQdHJkZEt4d1F4Z0FraFJ3TGpQNzYwRUEzd09RbmZjZDIxUnJPVTV3K1NvZi81Vjk3VC9NbGF2Y3JoNEF6Q0RnZC9acnBRRHU0RmJjUkg0QktZVkdoSHYzcUIxM3FJL08ybks1OWI2d0ZwVUtabWY1cC8rVXZ2d2F4a1pvY0lBQ3YyUDdvMXBCZngvMTFUQTJvbmJjUVo3RGtna3pQQVZGT0RQSlU5TjJZUkh6QzF4dmRHcExFU2M4TzhkVDB6dzNqOEJIcFgwOVNpRU1zZk1PdFcrUENpUGtlUnVmWDBESTRpamp5VVA2cjMvVWRoREtQdVo1OEgzRU1VNmRabU81Z3hjSUltVERSTG1Fclp2Vi9BSUg3ZTlvbHNHTXdNZnBjL3lYejhmbnpuTVlBUXhHSjY5bFJNaW1nN1VxbUplN3NXQUdFYjc4dVBaOU5NTGJOeUNsMEFoeHoyNTE4QUg5NnIrYi9qNFkwL3FUMmF5Q0NLVlN0K2FEMXVLRDAxWnJlSzNXVkc2S0daN0c1U3M4ZlFtQmoycWxDNXU0dEIrV3Y2dlNHdk1MZVB4aGZjOWRxdDdJdFI3a0hCQ1c1bnBmLzdKMzdydzlmWmFYR1pZejNacWZBZ0JLcGVaWHJBd0RuZ2NQTnovRzNhTVU2blhjdVlPKzlvUVh4UVdzNCtmOU1EVmJqUGQ5L01uVC92QmFoQkh5WFBXNmdYdWRYZTM3cHJSQ0dHSGRNUDNwMDc3dm81QUhRUVVjdmV5NTZmcGgrdTZ6d2RBZzFSdlFPdit0dU9WcGpjVUdodGJRZC8vWVg3ZVc0aUtHSHhUMU9rZDIxN0IxalA3OE8vNjJMVFMvQUtLOEw5NjNMcVZBaExrRmJOOUt6MzNiM3pKR1liNFQ1MS9ibUdLK2RtbEN2V0dZbnZ1ejROQkRPa25RQ0pzWnlmUDRscG83aDlBSWtTUjQvR0g5M0hlQzljT1U4MjNYRGZLZVJGOVBLVVFKUEkxbnZ1SHQyNnYrK2RYMGd6TnNERW9CdEY0YWtMbnpxOURkbTdWMC9DSnliV0dTR2NZZ2lxRTF4cmZURTRlOHUrOVNZWVFvS1hqa0xqSWdBSXBnTFJicjJET3V4bmNHRSsvWi8vb2ZlK3BETTE5SG1qYWZEb0k2T1NZUndmT2dkWWZ2bTVTQ01VaVNUdGJKQUxMN080TG5vYitHZlh2MS9RZlVubDNLMDFpc2d5aS9SeGJ0RkJ3UXNwVTlRaU9DSXV6ZnEvYnRVWmV2Nm91ZjhOUTBYNzdDY3dzY3hUQ2RlbE9SMFFoeGRZYm5GMUNwZEdaNHkxNHZXS3hqb0E4Yk4xQ2wzTEhIQ0ZwUktjQkFINjBicHJFUjJqaEM2NGFJQ0dHRUpPMlZLV1B4QVdXeU02bmVBQkhXRE5LNnRiUnZMMW5MeG9BN2VoV3pGbGMvNVRmKzA3eitsdkYwQnk0NmxtRU12bmhRSDN4QUQ2M3A1TnVBQkpDQ1ZsQ0tqT0hVSUl6QURLV0tIM2l1NlpXQU10bmVUMU1rYVhPcTBqekFuZHRmQkt4ZlM5ODY3STJOMEk5ZlNqM25GUVJqOGZUWHZjY2UwbUdJMUNCdHM3YStFZ3cwZHdObjEvRnN0TzRwdlJWUTV0cmpxaTVKVWtReEhudElYN3JDTC8rcnFWWlhPQi9LVm9HZk9LUWZlMGpQempWdmtUcTUxUVIwWVdMZVdiMXhJYzFYZGovY0NQSElBM3B3QUdtNmtxT2V2U0kzT0lpSEg5Q05Sck9lVldnMUJvU2x3ejgwU0p0RzFjcmUzeU1nU2JGcFZBME5VdHJxTndWV2lWVWFVRVlwRFBUQnRuLzlhcmx4aGNDTXdiNGVtczhXb2hmblFQbGdodGJvcTFIckNSREJXaDdzSjJaWXl5RDZ6VnRCYTdtdlJsbzMzenhablZidkNKUzlGN0I3WExWOGxKdmQ4dXkrVSsyK1U3V2VHak44ai9hTXExWCt5NUNyT3FBd3d0NXhkZDgrbGQxRFhmOW5kaDRIN3RhN2RxcTdQcVAyNzlXejh5MCtjTjgrdFh0Y2hjdjhvdkVxc0hvdllRQkFNQWJQSFBZOW5ieDkxR1pqQ1RNVTRmN1BxbWNPKzlrQytMTlArYjZmSEQyK2RDbGpLSVZISGxSUGZkVTNhWDZ2ci9jbW1wcWVLWG9iaXBUTmhEeU5YNTZ5SjAvWitRWFVhcmhycDlxelMxbmJmT05XYXlpRmlmZnNleC9heFRyNmE4MUxXMnJROGplMVY1WFZIaENXSHM2WFMxQUtscUVJbGhHR3dOSWlYdk1ENWVhUHNnZkFZZlQvSDFqTlZ2Y2xETUJTQkkxbzZkZXBHTUN2UGFwc2ZpRDdmUjFxZm15VjM3MWZJd0UxS1ZxYXpiUmZFMnFTZEs2emV1L0NSRWRJUU1LSkJDU2NTRURDaVFRa25FaEF3b2tFSkp4SVFNS0pCQ1NjU0VEQ2lRUWtuRWhBd29rRUpKeElRTUtKQkNTY1NFRENpUVFrbkVoQXdva0VKSnhJUU1LSkJDU2NTRURDaVFRa25FaEF3b2tFSkp4SVFNS0pCQ1NjU0VEQ2lRUWtuRWhBd29rRUpKeElRTUtKQkNTY1NFRENpUVFrbkVoQXdva0VKSnhJUU1LSkJDU2NTRURDaVFRa25Qd2Z5eTZPeW9aNm9yY0FBQUFBU1VWT1JLNUNZSUk9IiwgInNpemVzIjogIjE5MngxOTIiLCAidHlwZSI6ICJpbWFnZS9wbmciLCAicHVycG9zZSI6ICJhbnkifSwgeyJzcmMiOiAiZGF0YTppbWFnZS9wbmc7YmFzZTY0LGlWQk9SdzBLR2dvQUFBQU5TVWhFVWdBQUFnQUFBQUlBQ0FJQUFBQjdHa090QUFBUUFFbEVRVlI0bk96ZDZaTmQ1WDNnOFhQdTBxMmxOd250QWtrSWtKQVFJQVJZTEJabWQxaU1COXV4alFNek1SZzdOWk9FeWxUTm0va0hwbXBlcEtabUtza2trN0U5RTJ3OENZWVprM0pJeGdiQ2ptQVFxeEJpa3hDU0xDR2hwYnRCM1gyWE9ZcFZaZVBZM083V1BiZnYxZS96cVM0c3Y2Q0JjODk1dnM5NXpuSkx1L1ljU0FDSXA1QUFFSklBQUFRbEFBQkJDUUJBVUFJQUVKUUFBQVFsQUFCQkNRQkFVQUlBRUpRQUFBUWxBQUJCQ1FCQVVBSUFFSlFBQUFRbEFBQkJDUUJBVUFJQUVKUUFBQVFsQUFCQkNRQkFVQUlBRUpRQUFBUWxBQUJCQ1FCQVVBSUFFSlFBQUFRbEFBQkJDUUJBVUFJQUVKUUFBQVFsQUFCQkNRQkFVQUlBRUpRQUFBUWxBQUJCQ1FCQVVBSUFFSlFBQUFRbEFBQkJDUUJBVUFJQUVKUUFBQVFsQUFCQkNRQkFVQUlBRUpRQUFBUWxBQUJCQ1FCQVVBSUFFSlFBQUFRbEFBQkJDUUJBVUFJQUVKUUFBQVFsQUFCQkNRQkFVQUlBRUpRQUFBUWxBQUJCQ1FCQVVBSUFFSlFBQUFRbEFBQkJDUUJBVUFJQUVKUUFBQVFsQUFCQkNRQkFVQUlBRUpRQUFBUWxBQUJCQ1FCQVVBSUFFSlFBQUFRbEFBQkJDUUJBVUFJQUVKUUFBQVFsQUFCQkNRQkFVQUlBRUpRQUFBUWxBQUJCQ1FCQVVBSUFFSlFBQUFRbEFBQkJDUUJBVUFJQUVKUUFBQVFsQUFCQkNRQkFVQUlBRUpRQUFBUWxBQUJCbFJMYTJPaFk4djYrK3Q1OXRYMEhraU5INmlPanljaElNanBhSHhsTDZ2VjZ3cTlUU05PWlBXbnZqR1R1bkhUTnlrSmZiNXBNMXNIRDljMWJhOWxITVBoaE1qeFVyOW5tdjBHYXB0M2xwS3NyN2U1T3VydVNHZFBUMlFQSnZEbUY3Q1BvS2llMHJYVFhuZ01KYldOb3FMN3R2ZnA3dTJyYmQ5YXpjZWZRb0JIbmVDMWFrRjUrY2ZHOHM0c1QrcnMydlZ4OTVLbnFycC9aL3NlcnZ6ZWROemRkc2pnOVpWRmg2Y2xwejh6Sjk1aW1FNEMyOE02N3RXZGZyRzE5czJiRXowbVdnUy9mVkY2OG9QSG9zM04zL2E5L05MWnJqdzhpRndOOTZZclRDaGVzTFp4Nml2WG5xU2NBVXltYjd6LzdZdlhaRjJydjd6ZmM1SzVjU243bmk2V3pWbjdTcWNDTG02cy91TDlTcVNia0xWc2QrdFRhNG9YbkZtZk9USmdxQWpBMTl1NnIvL1R4eXZNdjFSSmE2d3MzbEM0Ky85YzM0S25ucXZmOXVKTFFXaGVjVzdqaTB0SzhPWmFHcG9BQXROcGIyMnFQUEZuZDhxYWhmMnFrYWZMTjI4cW5ML3ZWOVlmc2Mvbnp2eHB6bFhlcXJEcWpjUGtscGVWTFphQ2xCS0IxOW4xUXYvZHZ4OTdhWm95WllqTm5KUC8rcnE2dThpL0dtaU1qOWYvd24wYy8vQ2hoYXExWW5uN3h4dkxzQVJsb0VRRm9oYkZLOHRQSEt2LzRWTFZpZ2FFOVpKUE5HNjcreFVMUUEvOVFlZlJwQy85dElidFVjOFduUzVkZlVpeTdSejEvQXBDNzE5K3EvZkJ2eHc0Y1NtZ2ZoVUx5Ny81MTE1elpSMmVhK3cvVS8rT2ZqTmFzeWJXVFdmM0psMjhxbjM2cU80WHlaZnZtS0p2djMvdEE1UysvWi9Sdk85bHcvOHp6eDZiOFQyeXNHdjNiVFhiSVpKZGsvdmVEbGFxUEprOENrSmZEUS9YLzh1M1JaelpaV0doVFc5OCtOclM4K1k0eHBrMWxiZjdUNzR3ZTluQk1iZ1FnRjl0MjFQNzR2NDU2anJTZC9melRxZGZydS9mNm1Oclh1enZyZi96bm85dmZFK2xjQ0VEenZiaTUrbWZmSFJ2K01LSE5aWi9Sb2NHRU5wZDlUSC82M2JGWFgzY3kzWHdDMEdRYk4xWHZ2cmRTTTZmc0JJY0c2NE9XRnpwQmRwSG1mL3l2eXZNdmEwQ1R1ZE9xbVI1L3B2cC8vdDZkbmgxaitFUHZWTzBZMlFkMXovMlZJMGVTU3k2YzJIdjkrQVRPQUpybTJSZU0vaDNtNk9ndkFCM2wvcityYkhSalJmTUlRSE84OUZyMWIzNWs5SWZjM2Z0QUpidk1sdEFNQXRBRWIyMnJmZS9laXFra3RFQjJvSDMvaHhVMzd6YUZBQnl2SFR0ci8vMzdZNjc2UXN0a2g5dTNmekMyYzdjR0hDOEJPQzZEUS9XLy9QN1ltTFVmYUsyeHNTU2JlR1dYOFJPT2d3Qk1YcjFlLzU5L00rWVZrakFsQm9lVHUrOGRjeVBYOFJDQXlmdkpZN1Z0Tyt4OE1HWGUzRlovNUVrWGhDZFBBQ2Jwblhkci8vY1JTejh3eFI1OHFQcnVUaGNESmtrQUpxTlNxWC92dmpHVGY1aHkyUVhoNy8xd3JGcDFPRTZHQUV6R1EwL1VEaDFPZ0hid3djSGtrU2VkQkV5R0FFell3VVAxaHg2MytBTnQ1S2VQVmJJRE0yR0NCR0RDN3Z1N1N0VmxKMmduWTVYRWkxZ21RUUFtWnR1TzJtdGJuV3hDMjNsbFMyM0hMc2ZteEhnYjZNVDg5UEVwbVB5WHk4bUs1WVdscDZRRHZlbEFYNkcvTDVrOUswMkNlZXlaNm84NlpJcDMwMmRMRzlhSGUyUGxCd2ZxMllXeGc0ZHJCdy9YdCsyb3YvRk9iV3dzYWJHZlBGcjkrbGROYWlkQUFDWmcxNTc2bGpkYU44V1lNU05adTdxd2VtVng1V24yNmR5RUsybGVza25KN0ZuWi8vNmlmSysvVlh2MTllcUxyOVphOXJEazVxMjFQWHRyOCtjNVhzWkxBQ2JnNFZaTi82ZDFKNWRkWExyc29rSjNsL0VwWnk0YzVpYWJ1R1EvMTE5VmYvVHAybU5QVjQrTXRHSmJQL1JFOVphYkJXQzhCR0M4aG9ickxYZ0piVmM1L2ZUNnd1V1hsS1pQUytBRU1LMDd2Zll6eFVzdkxQN2pVNVhITjFielhoZmE5RXJ0ODc5Vm56SGR6R2xjcEhLOE5yMWN5L3VsSTluaS9oOTlxM3pkbFVaL1RqUXpaeVRYWDFXNjZ4dmx2cDRrVjlsQm1qVWdZWHdFWUx3MnZaTHY5UCtrV2NrZjN0RTFaN2FaQ3llcytYTUx2MzlIMTZ5QkpGZWJYaEtBOFJLQWNYbC9mMzNIcmh6bi8vUG5wbjl3ZTNkZnI5Ry81V3p5MXByVm4vNys3VjF6NStTNDNiZnZyTzA3NE5yT3VBakF1RHovVW83VC85Nlp5VGR2SzgrY21UQUZEQlF0MTllVC9sNjJ3ODlJOHZQOGk1N1ZIQmNCR0pmTnVkMzlXU3dtZDk2YUxZeWFpQkpJZHJKN3h5M2xZbTRQUzJ4K3d5clF1QWhBWXlPajlkMC95MnVpK0xVdmxCYk85eWtRemltTEM3ZmNuTmRkaUx0MjExdHoxMm1uTS9RMDlzNjdlZDMrcys3c3dqbXJ3ajB5Q2o5Mzd1cmkyck55MmYrekEzYjdld0xRbUFBMDlzNjd1WnhPWnVlLzExL3RPUXhDdSs2cVlpR2ZRZWlkN1ZhQkdoT0F4bklLd0dVWEZmdmQ5a05zc3dmU25ONmI5UFlPQVdoTUFCcDdkMmZ6enlXblQwdXV2c3ppRHh3OUVQSjQ4akcvNjNZbkVnRm9ZSGc0eWVQdC81ODZyOWhWTnYySG8rK0t1T0RjNWsrR2pvd2tMWHNKWGVjU2dBYjJIOGpsUkhMMUN0Ti9PR2JWaWx3R29nTUhuUVEwSUFBTjdNOWhIK3J1U2s1ZGtnQS9kOXJTZEZwMzBuVDdCYUFSQVdoZ2FDaHB1dFVyQ21scS9RZU9LUlRTbGFjMy81eDRhRWdBR2hDQUJrWnllSHZ0eVl0c2R2aVl4UXVTcGhzWkZZQUdqRVFOakl3bVRaZjNHM0doNC9UM05uOHN5dVBnUGNGNEVLbUIwWkhtWHdUT1kxK0hqdGJYbXpUZHlFakNKeE9BQnZLWVJQVDJKY0F2eStOZDZDTXQvMWI2amlNQURlU3pCT1FLY052d1ViU0gvaHhtUmFPV2dCb1JnQVpxT1R3R1VMUUMxRDVjSm13UHhVTHpVencyNXROdHdGQUVFSlFBQUFRbEFBQkJDUUJBVUFJQUVKUUFBQVFsQUFCQkNRQkFVQUlBRUpRQUFBUWxBQUJCQ1FCQVVBSUFFSlFBQUFRbEFBQkJDUUJBVUFJQUVKUUFBQVFsQUFCQkNRQkFVQUlBRUpRQUFBUWxBQUJCQ1FCQVVBSUFFSlFBQUFRbEFBQkJDUUJBVUFJQUVKUUFBQVFsQUFCQkNRQkFVQUlBRUpRQUFBUWxBQUJCQ1FCQVVBSUFFSlFBQUFRbEFBQkJDUUJBVUFJQUVKUUFBQVFsQUFCQkNRQkFVQUlBRUpRQUFBUWxBQUJCQ1FCQVVBSUFFSlFBQUFRbEFBQkJDUUJBVUFJQUVKUUFBQVFsQUFCQkNRQkFVQUlBRUpRQUFBUWxBQUJCQ1FCQVVBSUFFSlFBQUFRbEFBQkJDUUJBVUFJQUVKUUFBQVFsQUFCQkNRQkFVQUlBRUpRQUFBUWxBQUJCQ1FCQVVBSUFFSlFBQUFRbEFBQkJDUUJBVUFJQUVKUUFBQVFsQUFCQkNRQkFVQUlBRUpRQUFBUWxBQUJCQ1FCQVVBSUFFSlFBQUFRbEFBQkJDUUJBVUFJQUVKUUFBQVFsQUFCQkNRQkFVQUlBRUpRQUFBUWxBQUJCQ1FCQVVBSUFFSlFBQUFRbEFBQkJDUUJBVUFJQUVKUUFBQVFsQUFCQkNRQkFVQUlBRUpRQUFBUWxBQUJCQ1FCQVVBSUFFSlFBQUFRbEFBQkJDUUJBVUFJQUVKUUFBQVFsQUFCQkNRQkFVQUlBRUpRQUFBUWxBQUJCQ1FCQVVBSUFFSlFBQUFRbEFBQkJDUUJBVUFJQUVKUUFBQVFsQUFCQkNRQkFVQUlBRUpRQUFBUWxBQUJCQ1FCQVVBSUFFSlFBQUFRbEFBQkJDUUJBVUFJQUVKUUFBQVFsQUFCQkNRQkFVQUlBRUpRQUFBUWxBQUJCQ1FCQVVBSUFFSlFBQUFRbEFBQkJDUUJBVUFJQUVKUUFBQVFsQUFCQkNRQkFVQUlBRUpRQUFBUWxBQUJCQ1FCQVVBSUFFSlFBQUFRbEFBQkJDUUJBVUFJQUVKUUFBQVFsQUFCQkNRQkFVQUlBRUpRQUFBUWxBQTBVaTBuVFZhdjFoRGFSSnJTRGFxMzVCMFVlQis4SlJnQWFLSmVUcGhzYVRtZ1hXdHdlQm9lU3B1dks0ZUE5d1FoQUE5M2w1azhSQjRlTk92QXhnMFBOUHlpNnV4SStXU25oRStVeGljaGpzZ01kTFpjemdDNFQzQVlFb0lHdUhDWVJ6Z0RnVnh6TzRReWd5eGxBSXdyWlFNL001aThCN2R3bEFQQXhPM2MzLzZEbzdVbjRaQUxRd094WnpRL0F5MXVxOWJvR3dESFo0YkI1YXpWcHRwTm11Y2VyQVFGb0lJOEFmUGhSc24ybkFNQXg3N3g3OUtCb3VwTUdCS0FCQVdqZ3BGbEpIbDdkSWdCd3pDdGJtai85VDlOY1ptOG5HQUZvb0ZoSSsvdWF2eHM5ODN4bGRGUURJRGt5VW4vdXhSeldmMHoveDBFQUdsdTBvUGw3MGtkSGtvZWZhUDVPRHgzbm9jZXIyZUhRZEhrY3RpY2VBV2pzMUZOeTJaTWVlYktheDhNdjBFRU9IYTQvOW5RdU02RmxweGpjR3JPTkdsdTJKSmV0VktrbWYvK3drd0JDZS9EaGFpV2ZnMkQ1VW9OYlk3WlJZMHNXcDZWODNpcTFjVk0xajd2Zm9DTmtPMzhlcS8vSlB6M0F2M0JCUWtNQzBGaDJIWGpKeWJtc0FtVUxRSDkxYjJYM25sb0N3V1M3ZmJiekovbkkxbjhLcVdzQWpRbkF1S3c2STY4WHkxWXF5WCs3ZSt5d2l3RkVrdTN3Mlc1ZnlXdjhUMWFmWVdRYkY1dHBYTTQ3TzhjTk5UaWMvTVhkbFFPSE5HQXFtQ2EyWExhclp6djhZSjR2UlQ5M2paRnRYR3ltY2VudlRVOWJsdU8yMnJPMzlwLytZblRIVG10QkxTZTdyYlZ0eDlGZFBkdmhrOXlzV0Y3STR4VmVKeVFCR0s5MU9jOHBQdndvK1pQdmpEMy9zbXZDbkxDeTNmdlB2anVXeDFzZmZ0bDVaL3Ntc1BFU2dQRTY1NnhDSWVldFZhMGw5OXhmK2M0UHh2YnVOeS9saEpMdDB0KytaeXpidldzNTc5cWxZbkwyS3RQLzhmSjlBT00xclR1OTROeml4azI1ejlBM2I2MXRlWE4wL2JyQ3RaOHBPWk9sMHcwTjF4OThxTHJ4aFdwclhvQ2JIYVRkWFk2YThSS0FDYmg2US9HNUY2cTEvUGZqV2kxNTZybmFzeStNWnF1WjU2NHVublZtYXArbXN4d1pxYit5cGY3U2E5VTMzcTdsZDdmUHJ5aWt5WlViclA5TWdBQk13S3lCZE4wNXhad2VYZm5uc3NNbU94dklmckkvcjFwUk9IVkpPdENiRHZRVit2dTg1cEMyODhHQitxSER5Y0hEdFlPSDYyKy9XOS95eGhUYzBYRCsydUtzZm9mR0JBakF4Rnkxb1hVQitHV3ZiYTI5dGpVNThmVDNwak5uSHYzYXRkNS8rbXYyNTk2WmhiN2U1SlJGNmZScExUbVNXL0lQK2VoSWZjZXUrdUhCWkhDNE5qeDg5RHRCaDRhUHJvMWtmejA4NkhwUDAxeXp3WUEyTWJiWHhNeVpuVjV5WWZISlo5MnIweHlIQnV1SEJwT1AzNHg1ZE50bTE5dFBYVkpZdmFLd1ptVWgzOU9kUElmZmJGTDg4cGJzSEs2NmJVZTk1aGJmbkYyNnZqaHJJR0ZDQkdEQ3JydXkrTkxtMnBBdmRzOVRObHkrdGEyVy9UendEOG44ZVlWVnA2ZjdEK1N6d1hPSXk5dmJhOW04L3RXdHRmZjMyVWxhcEs4bnZlNEtxLzhUSmdBVE5xMDcvZHkxcFh2dUgwdG9pVDE3SUhFUzhnQUFDR1JKUkVGVWEzdjJKbm5KWVloK1pZdlpmcXZkZUsyYmZ5YkRjd0NUc2U3c3d0S1Q3VzNRRnBZdlRjOWJZL28vR1FJd1NWLzdRcm03S3dHbTFyVHU1R3MzbHhNbVJRQW1hZlpBZXN2TkZ0QmdpdDM2cFhJZTM5b2RoQUJNM2xrcml4dldPL0dFS2ZPWmk0b3JUek9JVFo1dGQxeHV1S1o0OGlLekQ1Z0NpeGVtMTExdEJuWmNCT0M0RkF2cDE3OWE3cDJaQUszVTE1dmNjVXM1T3dBVGpvTUFISysrbnZUT1c4dGxWNkdnVmJxN2ttL2RWdTd0TWZvZkx3Rm9nb1h6QzcvN2xiS3ZJSVVXS0JTUzIyOHB6NXRqN0dvQ0c3RTVWaXd2Zk9sR053VkI3cjV5VTNuNVVnTlhjOWlPVGZPcDg0b2FBTG42N2MrVjFwMWoxR29hQTFZenJWOVhuREU5dWZ1SEZXLytndWJLVm43KzVXK1h6bHJwdHA5bTB0SW1PM3RWMFRWaGFLNXlLZm5tcldXamY5TUpRUE9kdnF4dzF6Zksza3dMVFRGbmRuclhuZVhUbGhtc21zODJ6Y1g4dVlWLys2MnUxU3RzWGpndTJVSDBSOThzWndkVVFnNXMxcnhNNno3NmpOaU4xNVlLdGpGTVhMR1EzUFRaVW5ZUWRYblBjMjVjQk03WFp5NHFucjRzdmZlQnludTdmVGNJak5maUJVZGZ0bWppbnpjQnlOM2lCWVUvL0ViWEV4dXJEejVjSFJtVkFmZ2syYW56WjY4b1hucGgwWk9WTFNBQXJaRHR5cDllWHp4bmRlRytIMWRlZmQwdG92RHJyVG16Y1BQMXBUN3ZlR2dWQVdpZHZ0NzBkNzlTM3Y1ZTdTZVBWcmU4S1FQd0M2dk9LRnkxb2JqMFpHcytMU1VBclpidDRuZDhyYkI3NzlFTXZQeGFyVzVOaU1DeWsrTnpWeGV2M0ZCWU9NL1FQd1VFWUdwa3UvdHRYeW9jT0ZUL2Z5L1ZubnVodXYrQURoRExuRm5wQld1TDY4NHB6T3EzNERObEJHQXFaYnYrMVJ1SzJjL2IyK3NiTjFYZWZLZCthRkFKV3N2ZzAxb0RmZWtaeXdzWHJpMmN1c1NVZitvSlFGdFl2alJkdnZUbzZ5T0dodXJiZDlXejZ3VHY3YXJ2ZlY4UDZIajl2ZW44dWVuSmk5SnM4WFBKNHJSbnB1UzJFUUZvTHowOTZWa3JzcDlqazZQUnNlVDlmZlc5KzJyN0RpUkhqdFJIUnBLUjBXUjB0RDR5bHRRNy8rcEJyWlptd1J2NnNINWtKQWxvV25mU015UE5QdkZDb2VNL3lqUk51OHRKVjFmYTNYMzAyMXBtVEU5bkR5VHo1aFRtemttN3ZCZXJqUWxBVzhzT25zVUwwOFVMVC9CM1lIMTBwUDdXdHZyV3Q2c3Z2VlliSGs1T1lObUlmODdxZE1YcHhlVkwwdW5UeklXWllnTEExTXVHd2pWblpqK0Y2NitxLytUUjZ1UFBWS3N0dTB1MlZaUHZZakhac0w1MHpXVUZMemFnZlFnQWJXUmFkM3JqTmFVTDF4YS9mYy9ZQndkYk1qYTNaRFRPVmtKdS8ycDV6bXhEUCszRmhYamFUbmJOOEs0N3k4dE9hY2x3bVg5bFRsdWEvc0h0Um4vYWtRRFFqcktyaVAvbTYxMW5ucEgvL3BuenNMenFqTUx2L2FzdXkvMjBKd0dnZmQzNnhkSzhPVGtQblhtZUFXVC84dGwvUWdMdFNnQm9YOTFkNloyL1U1NCtMZWxFTTZZbmQ5N3FYZmEwTlFHZ3JRMzBwemRjM1pHVDZNOWRXeDdvTS9yVDFnU0FkbmZCMmtKdlQ5SlpCdnFTODg0Mit0UHVCSUIyVnl5a0Y2M3JzRWZoMXA5Znl2NjFFMmh2QWtBSE9HdGxod1hnckJWR2Z6cUFBTkFCRmk5TSt6cG5GV2hXZjdKd3ZpT0xEbUEzcFRNczZaenZpbHB5OGduKzdpWk9HRzVTcGpOMDBIWGduazY3WkUxWXpnRG9ETDA5K2V5ck9helY5ODlNb0NNNEE2QXo1SEVOb0xzcnFlWHdKUERNR2E0QTB4a0VnTTZReHpkSjlmZWxsV3JTZEwyOUNYUUVBYUF6NUhFRzBOK2JqbzAxL3hTZ3I4ZktLcDNCbmtwbldEQXZMVFoxYjEwNEwwM1RvOTlpT1Bla1pwNWJsRXJKL0hrSmRBUUJvRE9VeStuSzA1dTV1NjQ1ODlodlc3T3FtYjkyOVJtRlV0RTFBRHFEQU5BeExyMndhZmZYWnljVG56cnYyRys3NVB4aTJyd1IrOVByUFFSQXh4QUFPc2FLMHdwTEZqZG5xRjUvZm5HZy85aXZ5djV3MGZuTk9SRE9XRlk0ZFlsamlvNWhaNldUWEg5VkUyNWJLQldUcXpaOGJKNSs5V1dscGx4Z3VPNXEwMzg2aVFEUVNVNWJWcmo4MHVOdHdDMWZLUFgxZk94TUl2dS9YNzdwZUgvdE5aY1ZUMW5rZ0tLVDJGL3BNRGRjVlZ4LzN1UW4ydi9pdXRJNXEzN04zNzd1bk9MblB6djVCbHg4UWVIYXk5MVVUWWRKZCswNWtFQ25lZmp4eW84Zm10aERYS1ZTY3R1WFNxdFhmRkk4WHR4Yy9jSDlsUWs5SFpaZFFQNnR5MHRYYnJENFErY1JBRHJWYTF1cjkvMjRldkR3dUo3a1dqUS8vZkxueTRzWE5MNkd2SE4zL2E5L05MWnJ6N2grN2NCQThzWHJ5MmVlN2t5YWppUUFkTGJIbnE0K3RyRjY0T0J2SEs4WExVaXZ1S1M0ZHMzRVp1Z3Z2Rko5K01ucXJwLzl4bDg3ZXlDOTdPSmlFKzlNaGRZVEFFNEVlL2JXWG4rN3Z2OUFmV2lvL3RGSHlZeWV0SGRHTW5kT3VtWmxvYTkzOG5lT1pxY1htN2ZXM3Q5WEgvd3dHUjZ1ejVpVzlQU2tjMmFuSzVZWDVzLzF0QmNkVHdBQWdySjJDUkNVQUFBRUpRQUFRUWtBUUZBQ0FCQ1VBQUFFSlFBQVFRa0FRRkFDQUJDVUFBQUVKUUFBUVFrQVFGQUNBQkNVQUFBRUpRQUFRUWtBUUZBQ0FCQ1VBQUFFSlFBQVFRa0FRRkFDQUJDVUFBQUVKUUFBUVFrQVFGQUNBQkNVQUFBRUpRQUFRUWtBUUZBQ0FCQ1VBQUFFSlFBQVFRa0FRRkFDQUJDVUFBQUVKUUFBUVFrQVFGQUNBQkNVQUFBRUpRQUFRUWtBUUZBQ0FCQ1VBQUFFSlFBQVFRa0FRRkFDQUJDVUFBQUVKUUFBUVFrQVFGQUNBQkNVQUFBRUpRQUFRUWtBUUZBQ0FCQ1VBQUFFSlFBQVFRa0FRRkFDQUJDVUFBQUVKUUFBUVFrQVFGQUNBQkNVQUFBRUpRQUFRUWtBUUZBQ0FCQ1VBQUFFSlFBQVFRa0FRRkFDQUJDVUFBQUVKUUFBUVFrQVFGQUNBQkNVQUFBRUpRQUFRUWtBUUZBQ0FCQ1VBQUFFSlFBQVFRa0FRRkFDQUJDVUFBQUVKUUFBUVFrQVFGQUNBQkNVQUFBRUpRQUFRUWtBUUZBQ0FCQ1VBQUFFSlFBQVFRa0FRRkFDQUJDVUFBQUVKUUFBUVFrQVFGQUNBQkNVQUFBRUpRQUFRUWtBUUZBQ0FCQ1VBQUFFSlFBQVFRa0FRRkFDQUJDVUFBQUVKUUFBUVFrQVFGQUNBQkNVQUFBRUpRQUFRUWtBUUZBQ0FCQ1VBQUFFSlFBQVFRa0FRRkFDQUJEVS93Y0FBUC8vN2M0emZRQUFBQVpKUkVGVUF3QTlkWm51QVNnZmhRQUFBQUJKUlU1RXJrSmdnZz09IiwgInNpemVzIjogIjUxMng1MTIiLCAidHlwZSI6ICJpbWFnZS9wbmciLCAicHVycG9zZSI6ICJhbnkifV19"><style>
+</style><link rel="manifest" href="./manifest.webmanifest"><link rel="apple-touch-icon" href="./icon-192.png"><meta name="mobile-web-app-capable" content="yes"><script>try{var __p=JSON.parse(localStorage.getItem("asfar_palette_v1")||"\"\"");if(["p2","p3","p4","p5"].indexOf(__p)<0)__p="p3";document.documentElement.setAttribute("data-palette",__p)}catch(e){document.documentElement.setAttribute("data-palette","p3")}try{if(!location.hash){var __h=sessionStorage.getItem("asfar_last_hash_v1");if(__h&&/^#[\w%\/-]+$/.test(__h))history.replaceState(null,"",__h)}}catch(e){}</script><meta name="theme-color" content="#5b6be8"><meta name="application-name" content="أسفار"><meta name="apple-mobile-web-app-title" content="أسفار"><meta name="apple-mobile-web-app-capable" content="yes"><link rel="icon" type="image/png" href="data:image/png;base64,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"><link rel="apple-touch-icon" sizes="180x180" href="data:image/png;base64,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"><link rel="manifest" href="data:application/manifest+json;base64,eyJuYW1lIjogItij2LPZgdin2LEiLCAic2hvcnRfbmFtZSI6ICLYo9iz2YHYp9ixIiwgImRpc3BsYXkiOiAic3RhbmRhbG9uZSIsICJsYW5nIjogImFyIiwgImRpciI6ICJydGwiLCAiYmFja2dyb3VuZF9jb2xvciI6ICIjZTZlOWVmIiwgInRoZW1lX2NvbG9yIjogIiM1YjZiZTgiLCAiaWNvbnMiOiBbeyJzcmMiOiAiZGF0YTppbWFnZS9wbmc7YmFzZTY0LGlWQk9SdzBLR2dvQUFBQU5TVWhFVWdBQUFNQUFBQURBQ0FJQUFBRGR2dnRRQUFBT1NFbEVRVlI0bk8zYy9ZOFYxMzNIOGMvM25KbTVUL3ZBc3NDeXk1T0JlREZnRzRqYzJFNXNVeHVuaXVPb1NVaFUxM1ZVcTFWU0pUL1ZQL1MvYUpXZktxdFZVcVdxa0JORmNtVlZTdVhLY2YzUTFyWGFtQnJLSnRqWUdQQ3lzT1podlUvM3p0TTUzLzR3ZHlraDl5N0tubnRuTHV6M0pYN2JpKzR3ODU0elo4N01RbFBUTXhCaXBWVFJHeUJ1YlJLUWNDSUJDU2NTa0hBaUFRa25FcEJ3SWdFSkp4S1FjQ0lCQ1NjU2tIQWlBUWtuRXBCd0lnRUpKeEtRY0NJQkNTY1NrSEFpQVFrbkVwQndJZ0VKSnhLUWNDSUJDU2NTa0hBaUFRa25FcEJ3SWdFSkp4S1FjQ0lCQ1NjU2tIQWlBUWtuRXBCd0lnRUpKeEtRY0NJQkNTZGUwUnZRQWpPWUFZQ28rU2ZuYjdmMnh1L05Oa21wQWpibWhyM1JhM29vSUFiWVFpbVVBbWdOSWlRcDRnUW1CZWU0R1lHSGFnMWhCR09hQjR3WldxTlVRaFFpVHZQYkVnSzBSaERBOThBTVl4QW5zQmFrMERzaDlVcEExa0pybEt1SVlweWQ1SStuN05SRnZqTEQ4NHNjeDdBMnA4MGdRclZDZDI2blJ6NnZCL3NwamdFZ0NEQTd4ei83dWZuZ0k2NDNtUFBLT1R1WCttbzB2SlkyYmFUTm8yclRLRlhLemJoVmI4dytxUEQvWkpNWlJLaVVNYmVBbzhmTmY3OXJ6MDdhTUFRRFJOQUtvRnhQT010SUVtemFTTi8rbHI5cGhBQ2NuK1lmSEVtbUxyTHZRK1c0S1F5QVlTeVlRVUNwakRzMnE4OGRVSis5Ui9mM29SRTJkMTJ4Q2c3SVdnUUJ3SGpyRithVk44MkZhYzVPdTJ1blYyNm4rL1cwd3NJaXRteWl2L2hld01CZlBSOVBYdUJhTmIrQjhIclhFckVXVVF5MkdCMmhMeDdVRDk2bkFjUnh3VU5Sa1pjd2ExR3Q0T0lsL3NsTDZZbVQxdmRRcXpibmpJVWNxbXRTZzFvTkg1Mno3MDRZTU01OGJBY0h5SmhpTnViNlU2aGNBaEV1WGVGLytHbDY5TGo5dzY5NUc5WlRvMUZrUTRWOXM3R29Wbkh5QS92OXYwa21UdHBhRmI0UGE0c1pjbjVUZG5VNCt6R2ZtV1NpSHRvcWErSDdxRlp4NHFUOS90OG03MzlvcXhXWTRzNjNZZ0t5Rm4xVm5EaHBuLy83Wkg2aGVYWG9rWVBVeEZDS0Z1cThXR2VsS05mN3dKdkpNcXBWTVRmUHovOG9PZkdlTGVyeWlrSUNzaGFWTXQ3LzBQN3dTSkttQ0lJaVQ2RGxYVnVENlVIR0lnaVFwUGpCa2VUVWFWc3BGOU5RM2dFeEkvQngrU3IvOElVMGpKdVhMYkV5MmVVc2p2RjNMNlNYWnpqd0M4aTlpRWswNGNjdnBWZG51RmJEOGpQVGJxKzlFbURkeGhnaWRQdjZ0dndvYUMxS0pWeVo0Wis4bEg3dldiK2JHOUphcmdGbFYrNDMzemJIZjJscjFlWHF5WTVLa2lBMXNMYUxhM2VsRW1YcnZDdVFyWlZIVWJjMmpnaEtrYWZoKzgzV1d6SUcxUXFPVGRpMzN6RVAzNjhYNjduZWxPVWFrTmFZVzhBcmI1amxqNWtpTkNJb3dzZ0cyakpLYXdhcEZIVGhMR2RvRCsrZXNKTlQ3UC8yZ3o4UmtnU2J4MmovM2RxazZQaGFKd0ZSakpsWm5yekEwNSt3WlZSS2JSdGlodS9obFRmTS9yM0s5eW5QQzFsK0FXWER6OXZ2bUtucDVSYmxpTkNJTUw1REhYcEVqVy9YMVFxVWd1ckNBakF6U2lWY3ZoSi9kSTZEWUVVQnBkZzhTdC84aWg5RlhiblVXc3ZXb3Q3QSs2Zk5xLzltM3o5dHk2WFcyOG1NSU1EVVJYN25mKzN2UHBqcklKUmZRRW9oVHZET2NhTlUyNk5GaEViSXYzZlFPL3lrcHhXaUdHR1VmYmdMQXhBalNwQ2tLei8yV1VOekN4eDNKNkRzS3p3UEIrN1c5KzdXTC80c2ZlWE50Rkp1UGNBd2d4U09Ick5mdUUvZmhwZXc3QlE1ZjRIUFRyYTlXVkFLOVFZZS9ZTDNCNy92TlVKRXR2bjZSSmVPRFRPMDgrc1oyZE82cnI3bXdZeDZBMHJocWE5NlNZclgzekxWU292eE83dTlQVE5wTDB6ejJDakZjVTZQeVhKcWxSbWV4dGxKVzY5RDZ4WWZJRUlZWWNjMitzYVRYaGcyWDc0Um1Xek1Ea044OHl2ZTlxMFV0aG53dEVhOWpqT1QxdFA1M2MvbmQ1U0k2Tno1NWY1ZEJIenBVYTlVUW1xTGY4amNhNGlRV3BSSytOS2ozakw3aG9HUHA1aHkzSDA1QlVTRUpPR1pUNW1veFh3bXU2TVpIYUZkTzFVWVFjdlkwNHBXQ0NQcytvemFPRUpKMHZvY0k4TE1wNXlrbkZ0QytRV1VHalRDMXN0dTJVODNqMUs1b1BYNFcwWDJGR2p6UmtwTmk0Q1lvUWlOa0ZPSE80UGZWbjRCR1lzNGFYdG1XTXNEL2FSMU4rNjNiaU1NclRBNFFMYk5paERSMG11dmVXMVJmbGNMdGpDbTdZSmJkcHVtWk81ek0wclJjcXRXaERTRnRaMWYyR3k3UFRsOWo3aE5TVURDaVFRa25FaEF3b2tFSkp4SVFNS0pCQ1NjU0VEQ2lRUWtuRWhBd29rRUpKeElRTUtKQkNTY1NFRENpUVFrbkVoQXdva0VKSnhJUU1LSkJDU2NTRURDaVFRa25FaEF3b2tFSkp4SVFNS0pCQ1NjU0VEQ2lRUWtuRWhBd29rRUpKeElRTUtKQkNTY1NFRENpUVFrbkVoQXdva0VKSnhJUU1LSkJDU2NTRURDaVFRa25FaEF3b2tFSkp4SVFNS0pCQ1NjU0VEQ2lRUWtuRWhBd29rRUpKeElRTUtKQkNTY1NFRENpUVFrbkVoQXdva0VKSnhJUU1LSkJDU2NTRURDaVFRa25FaEF3b2tFSkp4SVFNS0pCQ1NjU0VEQ1NVNEJNYUFVUEEvZzFoOGdRaHpEMmpZL0ZrdU01U2dDVVpzZk16d1BTb0h6MnBGNWpVQU1wUkQ0N2ZxQklwcWRZMnZiN3hvQkVNRmF6TTZ4VXExM0V6T0NnRlNPMTVXY3Zzb3lBaDk5ZldSTWkwU1k0ZnM0ZTU0WDZsQ3FiV1NyWERhS0w5Wng3ano3WG9zeGhnakdvcjhQUVFCcmM5cXEvRVlnclRFODFQYTg4WDFNZjhJVEowMjVsTjgvL3RaaUxjb2xuUGlWbWI3RXZ0LzJJclZ1aVBUdE53SUJzQmJiTmhGUjYya1FNNVRHeTYrWmhVWDRualIwSTJzUmVGaFl4TCs4YnBSdVV3OURLV3piclBMY2V6a0ZSSVEweGRaTmFxQVBwdFZFaHhtbEFPY3Y4cEVYRTYzZyt6QTJ2NWxnTDJPR3NmQjlLSVVqTHlibkwzSXBhSHY5R3VqRGxqRkswL3lta2w0K1gwT0VKTVdHZGJSam0zcDN3bFlyTFhhQnRhaFc4SXRqTmsyVFB6cnNEUTlSRk1NWVdHNTc3OVlqbUx2VE9rRVJmQTlCZ0Nzei9NSS9wdG11YXpuQUVDR0tzV2RjclIrbU1FYWJTWGJuNVJRUUFHWm9oYzhkME1jbWJMdmRuVFYwYk1KT1hrd2UvYnkrZDQ5YXU0YktQdHJkZEt4d1F4Z0FraFJ3TGpQNzYwRUEzd09RbmZjZDIxUnJPVTV3K1NvZi81Vjk3VC9NbGF2Y3JoNEF6Q0RnZC9acnBRRHU0RmJjUkg0QktZVkdoSHYzcUIxM3FJL08ybks1OWI2d0ZwVUtabWY1cC8rVXZ2d2F4a1pvY0lBQ3YyUDdvMXBCZngvMTFUQTJvbmJjUVo3RGtna3pQQVZGT0RQSlU5TjJZUkh6QzF4dmRHcExFU2M4TzhkVDB6dzNqOEJIcFgwOVNpRU1zZk1PdFcrUENpUGtlUnVmWDBESTRpamp5VVA2cjMvVWRoREtQdVo1OEgzRU1VNmRabU81Z3hjSUltVERSTG1Fclp2Vi9BSUg3ZTlvbHNHTXdNZnBjL3lYejhmbnpuTVlBUXhHSjY5bFJNaW1nN1VxbUplN3NXQUdFYjc4dVBaOU5NTGJOeUNsMEFoeHoyNTE4QUg5NnIrYi9qNFkwL3FUMmF5Q0NLVlN0K2FEMXVLRDAxWnJlSzNXVkc2S0daN0c1U3M4ZlFtQmoycWxDNXU0dEIrV3Y2dlNHdk1MZVB4aGZjOWRxdDdJdFI3a0hCQ1c1bnBmLzdKMzdydzlmWmFYR1pZejNacWZBZ0JLcGVaWHJBd0RuZ2NQTnovRzNhTVU2blhjdVlPKzlvUVh4UVdzNCtmOU1EVmJqUGQ5L01uVC92QmFoQkh5WFBXNmdYdWRYZTM3cHJSQ0dHSGRNUDNwMDc3dm81QUhRUVVjdmV5NTZmcGgrdTZ6d2RBZzFSdlFPdit0dU9WcGpjVUdodGJRZC8vWVg3ZVc0aUtHSHhUMU9rZDIxN0IxalA3OE8vNjJMVFMvQUtLOEw5NjNMcVZBaExrRmJOOUt6MzNiM3pKR1liNFQ1MS9ibUdLK2RtbEN2V0dZbnZ1ejROQkRPa25RQ0pzWnlmUDRscG83aDlBSWtTUjQvR0g5M0hlQzljT1U4MjNYRGZLZVJGOVBLVVFKUEkxbnZ1SHQyNnYrK2RYMGd6TnNERW9CdEY0YWtMbnpxOURkbTdWMC9DSnliV0dTR2NZZ2lxRTF4cmZURTRlOHUrOVNZWVFvS1hqa0xqSWdBSXBnTFJicjJET3V4bmNHRSsvWi8vb2ZlK3BETTE5SG1qYWZEb0k2T1NZUndmT2dkWWZ2bTVTQ01VaVNUdGJKQUxMN080TG5vYitHZlh2MS9RZlVubDNLMDFpc2d5aS9SeGJ0RkJ3UXNwVTlRaU9DSXV6ZnEvYnRVWmV2Nm91ZjhOUTBYNzdDY3dzY3hUQ2RlbE9SMFFoeGRZYm5GMUNwZEdaNHkxNHZXS3hqb0E4Yk4xQ2wzTEhIQ0ZwUktjQkFINjBicHJFUjJqaEM2NGFJQ0dHRUpPMlZLV1B4QVdXeU02bmVBQkhXRE5LNnRiUnZMMW5MeG9BN2VoV3pGbGMvNVRmKzA3eitsdkYwQnk0NmxtRU12bmhRSDN4QUQ2M3A1TnVBQkpDQ1ZsQ0tqT0hVSUl6QURLV0tIM2l1NlpXQU10bmVUMU1rYVhPcTBqekFuZHRmQkt4ZlM5ODY3STJOMEk5ZlNqM25GUVJqOGZUWHZjY2UwbUdJMUNCdHM3YStFZ3cwZHdObjEvRnN0TzRwdlJWUTV0cmpxaTVKVWtReEhudElYN3JDTC8rcnFWWlhPQi9LVm9HZk9LUWZlMGpQempWdmtUcTUxUVIwWVdMZVdiMXhJYzFYZGovY0NQSElBM3B3QUdtNmtxT2V2U0kzT0lpSEg5Q05Sck9lVldnMUJvU2x3ejgwU0p0RzFjcmUzeU1nU2JGcFZBME5VdHJxTndWV2lWVWFVRVlwRFBUQnRuLzlhcmx4aGNDTXdiNGVtczhXb2hmblFQbGdodGJvcTFIckNSREJXaDdzSjJaWXl5RDZ6VnRCYTdtdlJsbzMzenhablZidkNKUzlGN0I3WExWOGxKdmQ4dXkrVSsyK1U3V2VHak44ai9hTXExWCt5NUNyT3FBd3d0NXhkZDgrbGQxRFhmOW5kaDRIN3RhN2RxcTdQcVAyNzlXejh5MCtjTjgrdFh0Y2hjdjhvdkVxc0hvdllRQkFNQWJQSFBZOW5ieDkxR1pqQ1RNVTRmN1BxbWNPKzlrQytMTlArYjZmSEQyK2RDbGpLSVZISGxSUGZkVTNhWDZ2ci9jbW1wcWVLWG9iaXBUTmhEeU5YNTZ5SjAvWitRWFVhcmhycDlxelMxbmJmT05XYXlpRmlmZnNleC9heFRyNmE4MUxXMnJROGplMVY1WFZIaENXSHM2WFMxQUtscUVJbGhHR3dOSWlYdk1ENWVhUHNnZkFZZlQvSDFqTlZ2Y2xETUJTQkkxbzZkZXBHTUN2UGFwc2ZpRDdmUjFxZm15VjM3MWZJd0UxS1ZxYXpiUmZFMnFTZEs2emV1L0NSRWRJUU1LSkJDU2NTRURDaVFRa25FaEF3b2tFSkp4SVFNS0pCQ1NjU0VEQ2lRUWtuRWhBd29rRUpKeElRTUtKQkNTY1NFRENpUVFrbkVoQXdva0VKSnhJUU1LSkJDU2NTRURDaVFRa25FaEF3b2tFSkp4SVFNS0pCQ1NjU0VEQ2lRUWtuRWhBd29rRUpKeElRTUtKQkNTY1NFRENpUVFrbkVoQXdva0VKSnhJUU1LSkJDU2NTRURDaVFRa25Qd2Z5eTZPeW9aNm9yY0FBQUFBU1VWT1JLNUNZSUk9IiwgInNpemVzIjogIjE5MngxOTIiLCAidHlwZSI6ICJpbWFnZS9wbmciLCAicHVycG9zZSI6ICJhbnkifSwgeyJzcmMiOiAiZGF0YTppbWFnZS9wbmc7YmFzZTY0LGlWQk9SdzBLR2dvQUFBQU5TVWhFVWdBQUFnQUFBQUlBQ0FJQUFBQjdHa090QUFBUUFFbEVRVlI0bk96ZDZaTmQ1WDNnOFhQdTBxMmxOd250QWtrSWtKQVFJQVJZTEJabWQxaU1COXV4alFNek1SZzdOWk9FeWxUTm0va0hwbXBlcEtabUtza2trN0U5RTJ3OENZWVprM0pJeGdiQ2ptQVFxeEJpa3hDU0xDR2hwYnRCM1gyWE9ZcFZaZVBZM083V1BiZnYxZS96cVM0c3Y2Q0JjODk1dnM5NXpuSkx1L1ljU0FDSXA1QUFFSklBQUFRbEFBQkJDUUJBVUFJQUVKUUFBQVFsQUFCQkNRQkFVQUlBRUpRQUFBUWxBQUJCQ1FCQVVBSUFFSlFBQUFRbEFBQkJDUUJBVUFJQUVKUUFBQVFsQUFCQkNRQkFVQUlBRUpRQUFBUWxBQUJCQ1FCQVVBSUFFSlFBQUFRbEFBQkJDUUJBVUFJQUVKUUFBQVFsQUFCQkNRQkFVQUlBRUpRQUFBUWxBQUJCQ1FCQVVBSUFFSlFBQUFRbEFBQkJDUUJBVUFJQUVKUUFBQVFsQUFCQkNRQkFVQUlBRUpRQUFBUWxBQUJCQ1FCQVVBSUFFSlFBQUFRbEFBQkJDUUJBVUFJQUVKUUFBQVFsQUFCQkNRQkFVQUlBRUpRQUFBUWxBQUJCQ1FCQVVBSUFFSlFBQUFRbEFBQkJDUUJBVUFJQUVKUUFBQVFsQUFCQkNRQkFVQUlBRUpRQUFBUWxBQUJCQ1FCQVVBSUFFSlFBQUFRbEFBQkJDUUJBVUFJQUVKUUFBQVFsQUFCQkNRQkFVQUlBRUpRQUFBUWxBQUJCQ1FCQVVBSUFFSlFBQUFRbEFBQkJDUUJBVUFJQUVKUUFBQVFsQUFCQkNRQkFVQUlBRUpRQUFBUWxBQUJCbFJMYTJPaFk4djYrK3Q1OXRYMEhraU5INmlPanljaElNanBhSHhsTDZ2VjZ3cTlUU05PWlBXbnZqR1R1bkhUTnlrSmZiNXBNMXNIRDljMWJhOWxITVBoaE1qeFVyOW5tdjBHYXB0M2xwS3NyN2U1T3VydVNHZFBUMlFQSnZEbUY3Q1BvS2llMHJYVFhuZ01KYldOb3FMN3R2ZnA3dTJyYmQ5YXpjZWZRb0JIbmVDMWFrRjUrY2ZHOHM0c1QrcnMydlZ4OTVLbnFycC9aL3NlcnZ6ZWROemRkc2pnOVpWRmg2Y2xwejh6Sjk1aW1FNEMyOE02N3RXZGZyRzE5czJiRXowbVdnUy9mVkY2OG9QSG9zM04zL2E5L05MWnJqdzhpRndOOTZZclRDaGVzTFp4Nml2WG5xU2NBVXltYjd6LzdZdlhaRjJydjd6ZmM1SzVjU243bmk2V3pWbjdTcWNDTG02cy91TDlTcVNia0xWc2QrdFRhNG9YbkZtZk9USmdxQWpBMTl1NnIvL1R4eXZNdjFSSmE2d3MzbEM0Ky85YzM0S25ucXZmOXVKTFFXaGVjVzdqaTB0SzhPWmFHcG9BQXROcGIyMnFQUEZuZDhxYWhmMnFrYWZMTjI4cW5ML3ZWOVlmc2Mvbnp2eHB6bFhlcXJEcWpjUGtscGVWTFphQ2xCS0IxOW4xUXYvZHZ4OTdhWm95WllqTm5KUC8rcnE2dThpL0dtaU1qOWYvd24wYy8vQ2hoYXExWW5uN3h4dkxzQVJsb0VRRm9oYkZLOHRQSEt2LzRWTFZpZ2FFOVpKUE5HNjcreFVMUUEvOVFlZlJwQy85dElidFVjOFduUzVkZlVpeTdSejEvQXBDNzE5K3EvZkJ2eHc0Y1NtZ2ZoVUx5Ny81MTE1elpSMmVhK3cvVS8rT2ZqTmFzeWJXVFdmM0psMjhxbjM2cU80WHlaZnZtS0p2djMvdEE1UysvWi9Sdk85bHcvOHp6eDZiOFQyeXNHdjNiVFhiSVpKZGsvdmVEbGFxUEprOENrSmZEUS9YLzh1M1JaelpaV0doVFc5OCtOclM4K1k0eHBrMWxiZjdUNzR3ZTluQk1iZ1FnRjl0MjFQNzR2NDU2anJTZC9melRxZGZydS9mNm1Oclh1enZyZi96bm85dmZFK2xjQ0VEenZiaTUrbWZmSFJ2K01LSE5aWi9Sb2NHRU5wZDlUSC82M2JGWFgzY3kzWHdDMEdRYk4xWHZ2cmRTTTZmc0JJY0c2NE9XRnpwQmRwSG1mL3l2eXZNdmEwQ1R1ZE9xbVI1L3B2cC8vdDZkbmgxaitFUHZWTzBZMlFkMXovMlZJMGVTU3k2YzJIdjkrQVRPQUpybTJSZU0vaDNtNk9ndkFCM2wvcityYkhSalJmTUlRSE84OUZyMWIzNWs5SWZjM2Z0QUpidk1sdEFNQXRBRWIyMnJmZS9laXFra3RFQjJvSDMvaHhVMzd6YUZBQnl2SFR0ci8vMzdZNjc2UXN0a2g5dTNmekMyYzdjR0hDOEJPQzZEUS9XLy9QN1ltTFVmYUsyeHNTU2JlR1dYOFJPT2d3Qk1YcjFlLzU5L00rWVZrakFsQm9lVHUrOGRjeVBYOFJDQXlmdkpZN1Z0Tyt4OE1HWGUzRlovNUVrWGhDZFBBQ2Jwblhkci8vY1JTejh3eFI1OHFQcnVUaGNESmtrQUpxTlNxWC92dmpHVGY1aHkyUVhoNy8xd3JGcDFPRTZHQUV6R1EwL1VEaDFPZ0hid3djSGtrU2VkQkV5R0FFell3VVAxaHg2MytBTnQ1S2VQVmJJRE0yR0NCR0RDN3Z1N1N0VmxKMmduWTVYRWkxZ21RUUFtWnR1TzJtdGJuV3hDMjNsbFMyM0hMc2ZteEhnYjZNVDg5UEVwbVB5WHk4bUs1WVdscDZRRHZlbEFYNkcvTDVrOUswMkNlZXlaNm84NlpJcDMwMmRMRzlhSGUyUGxCd2ZxMllXeGc0ZHJCdy9YdCsyb3YvRk9iV3dzYWJHZlBGcjkrbGROYWlkQUFDWmcxNTc2bGpkYU44V1lNU05adTdxd2VtVng1V24yNmR5RUsybGVza25KN0ZuWi8vNmlmSysvVlh2MTllcUxyOVphOXJEazVxMjFQWHRyOCtjNVhzWkxBQ2JnNFZaTi82ZDFKNWRkWExyc29rSjNsL0VwWnk0YzVpYWJ1R1EvMTE5VmYvVHAybU5QVjQrTXRHSmJQL1JFOVphYkJXQzhCR0M4aG9ickxYZ0piVmM1L2ZUNnd1V1hsS1pQUytBRU1LMDd2Zll6eFVzdkxQN2pVNVhITjFielhoZmE5RXJ0ODc5Vm56SGR6R2xjcEhLOE5yMWN5L3VsSTluaS9oOTlxM3pkbFVaL1RqUXpaeVRYWDFXNjZ4dmx2cDRrVjlsQm1qVWdZWHdFWUx3MnZaTHY5UCtrV2NrZjN0RTFaN2FaQ3llcytYTUx2MzlIMTZ5QkpGZWJYaEtBOFJLQWNYbC9mMzNIcmh6bi8vUG5wbjl3ZTNkZnI5Ry81V3p5MXByVm4vNys3VjF6NStTNDNiZnZyTzA3NE5yT3VBakF1RHovVW83VC85Nlp5VGR2SzgrY21UQUZEQlF0MTllVC9sNjJ3ODlJOHZQOGk1N1ZIQmNCR0pmTnVkMzlXU3dtZDk2YUxZeWFpQkpJZHJKN3h5M2xZbTRQUzJ4K3d5clF1QWhBWXlPajlkMC95MnVpK0xVdmxCYk85eWtRemltTEM3ZmNuTmRkaUx0MjExdHoxMm1uTS9RMDlzNjdlZDMrcys3c3dqbXJ3ajB5Q2o5Mzd1cmkyck55MmYrekEzYjdld0xRbUFBMDlzNjd1WnhPWnVlLzExL3RPUXhDdSs2cVlpR2ZRZWlkN1ZhQkdoT0F4bklLd0dVWEZmdmQ5a05zc3dmU25ONmI5UFlPQVdoTUFCcDdkMmZ6enlXblQwdXV2c3ppRHh3OUVQSjQ4akcvNjNZbkVnRm9ZSGc0eWVQdC81ODZyOWhWTnYySG8rK0t1T0RjNWsrR2pvd2tMWHNKWGVjU2dBYjJIOGpsUkhMMUN0Ti9PR2JWaWx3R29nTUhuUVEwSUFBTjdNOWhIK3J1U2s1ZGtnQS9kOXJTZEZwMzBuVDdCYUFSQVdoZ2FDaHB1dFVyQ21scS9RZU9LUlRTbGFjMy81eDRhRWdBR2hDQUJrWnllSHZ0eVl0c2R2aVl4UXVTcGhzWkZZQUdqRVFOakl3bVRaZjNHM0doNC9UM05uOHN5dVBnUGNGNEVLbUIwWkhtWHdUT1kxK0hqdGJYbXpUZHlFakNKeE9BQnZLWVJQVDJKY0F2eStOZDZDTXQvMWI2amlNQURlU3pCT1FLY052d1ViU0gvaHhtUmFPV2dCb1JnQVpxT1R3R1VMUUMxRDVjSm13UHhVTHpVencyNXROdHdGQUVFSlFBQUFRbEFBQkJDUUJBVUFJQUVKUUFBQVFsQUFCQkNRQkFVQUlBRUpRQUFBUWxBQUJCQ1FCQVVBSUFFSlFBQUFRbEFBQkJDUUJBVUFJQUVKUUFBQVFsQUFCQkNRQkFVQUlBRUpRQUFBUWxBQUJCQ1FCQVVBSUFFSlFBQUFRbEFBQkJDUUJBVUFJQUVKUUFBQVFsQUFCQkNRQkFVQUlBRUpRQUFBUWxBQUJCQ1FCQVVBSUFFSlFBQUFRbEFBQkJDUUJBVUFJQUVKUUFBQVFsQUFCQkNRQkFVQUlBRUpRQUFBUWxBQUJCQ1FCQVVBSUFFSlFBQUFRbEFBQkJDUUJBVUFJQUVKUUFBQVFsQUFCQkNRQkFVQUlBRUpRQUFBUWxBQUJCQ1FCQVVBSUFFSlFBQUFRbEFBQkJDUUJBVUFJQUVKUUFBQVFsQUFCQkNRQkFVQUlBRUpRQUFBUWxBQUJCQ1FCQVVBSUFFSlFBQUFRbEFBQkJDUUJBVUFJQUVKUUFBQVFsQUFCQkNRQkFVQUlBRUpRQUFBUWxBQUJCQ1FCQVVBSUFFSlFBQUFRbEFBQkJDUUJBVUFJQUVKUUFBQVFsQUFCQkNRQkFVQUlBRUpRQUFBUWxBQUJCQ1FCQVVBSUFFSlFBQUFRbEFBQkJDUUJBVUFJQUVKUUFBQVFsQUFCQkNRQkFVQUlBRUpRQUFBUWxBQUJCQ1FCQVVBSUFFSlFBQUFRbEFBQkJDUUJBVUFJQUVKUUFBQVFsQUFCQkNRQkFVQUlBRUpRQUFBUWxBQUJCQ1FCQVVBSUFFSlFBQUFRbEFBQkJDUUJBVUFJQUVKUUFBQVFsQUFCQkNRQkFVQUlBRUpRQUFBUWxBQUJCQ1FCQVVBSUFFSlFBQUFRbEFBQkJDUUJBVUFJQUVKUUFBQVFsQUFCQkNRQkFVQUlBRUpRQUFBUWxBQUJCQ1FCQVVBSUFFSlFBQUFRbEFBQkJDUUJBVUFJQUVKUUFBQVFsQUFCQkNRQkFVQUlBRUpRQUFBUWxBQUJCQ1FCQVVBSUFFSlFBQUFRbEFBQkJDUUJBVUFJQUVKUUFBQVFsQUFCQkNRQkFVQUlBRUpRQUFBUWxBQTBVaTBuVFZhdjFoRGFSSnJTRGFxMzVCMFVlQis4SlJnQWFLSmVUcGhzYVRtZ1hXdHdlQm9lU3B1dks0ZUE5d1FoQUE5M2w1azhSQjRlTk92QXhnMFBOUHlpNnV4SStXU25oRStVeGljaGpzZ01kTFpjemdDNFQzQVlFb0lHdUhDWVJ6Z0RnVnh6TzRReWd5eGxBSXdyWlFNL001aThCN2R3bEFQQXhPM2MzLzZEbzdVbjRaQUxRd094WnpRL0F5MXVxOWJvR3dESFo0YkI1YXpWcHRwTm11Y2VyQVFGb0lJOEFmUGhSc24ybkFNQXg3N3g3OUtCb3VwTUdCS0FCQVdqZ3BGbEpIbDdkSWdCd3pDdGJtai85VDlOY1ptOG5HQUZvb0ZoSSsvdWF2eHM5ODN4bGRGUURJRGt5VW4vdXhSeldmMHoveDBFQUdsdTBvUGw3MGtkSGtvZWZhUDVPRHgzbm9jZXIyZUhRZEhrY3RpY2VBV2pzMUZOeTJaTWVlYktheDhNdjBFRU9IYTQvOW5RdU02RmxweGpjR3JPTkdsdTJKSmV0VktrbWYvK3drd0JDZS9EaGFpV2ZnMkQ1VW9OYlk3WlJZMHNXcDZWODNpcTFjVk0xajd2Zm9DTmtPMzhlcS8vSlB6M0F2M0JCUWtNQzBGaDJIWGpKeWJtc0FtVUxRSDkxYjJYM25sb0N3V1M3ZmJiekovbkkxbjhLcVdzQWpRbkF1S3c2STY4WHkxWXF5WCs3ZSt5d2l3RkVrdTN3Mlc1ZnlXdjhUMWFmWVdRYkY1dHBYTTQ3TzhjTk5UaWMvTVhkbFFPSE5HQXFtQ2EyWExhclp6djhZSjR2UlQ5M2paRnRYR3ltY2VudlRVOWJsdU8yMnJPMzlwLytZblRIVG10QkxTZTdyYlZ0eDlGZFBkdmhrOXlzV0Y3STR4VmVKeVFCR0s5MU9jOHBQdndvK1pQdmpEMy9zbXZDbkxDeTNmdlB2anVXeDFzZmZ0bDVaL3Ntc1BFU2dQRTY1NnhDSWVldFZhMGw5OXhmK2M0UHh2YnVOeS9saEpMdDB0KytaeXpidldzNTc5cWxZbkwyS3RQLzhmSjlBT00xclR1OTROeml4azI1ejlBM2I2MXRlWE4wL2JyQ3RaOHBPWk9sMHcwTjF4OThxTHJ4aFdwclhvQ2JIYVRkWFk2YThSS0FDYmg2US9HNUY2cTEvUGZqV2kxNTZybmFzeStNWnF1WjU2NHVublZtYXArbXN4d1pxYit5cGY3U2E5VTMzcTdsZDdmUHJ5aWt5WlViclA5TWdBQk13S3lCZE4wNXhad2VYZm5uc3NNbU94dklmckkvcjFwUk9IVkpPdENiRHZRVit2dTg1cEMyODhHQitxSER5Y0hEdFlPSDYyKy9XOS95eGhUYzBYRCsydUtzZm9mR0JBakF4Rnkxb1hVQitHV3ZiYTI5dGpVNThmVDNwak5uSHYzYXRkNS8rbXYyNTk2WmhiN2U1SlJGNmZScExUbVNXL0lQK2VoSWZjZXUrdUhCWkhDNE5qeDg5RHRCaDRhUHJvMWtmejA4NkhwUDAxeXp3WUEyTWJiWHhNeVpuVjV5WWZISlo5MnIweHlIQnV1SEJwT1AzNHg1ZE50bTE5dFBYVkpZdmFLd1ptVWgzOU9kUElmZmJGTDg4cGJzSEs2NmJVZTk1aGJmbkYyNnZqaHJJR0ZDQkdEQ3JydXkrTkxtMnBBdmRzOVRObHkrdGEyVy9UendEOG44ZVlWVnA2ZjdEK1N6d1hPSXk5dmJhOW04L3RXdHRmZjMyVWxhcEs4bnZlNEtxLzhUSmdBVE5xMDcvZHkxcFh2dUgwdG9pVDE3SUhFUzhnQUFDR1JKUkVGVWEzdjJKbm5KWVloK1pZdlpmcXZkZUsyYmZ5YkRjd0NUc2U3c3d0S1Q3VzNRRnBZdlRjOWJZL28vR1FJd1NWLzdRcm03S3dHbTFyVHU1R3MzbHhNbVJRQW1hZlpBZXN2TkZ0QmdpdDM2cFhJZTM5b2RoQUJNM2xrcml4dldPL0dFS2ZPWmk0b3JUek9JVFo1dGQxeHV1S1o0OGlLekQ1Z0NpeGVtMTExdEJuWmNCT0M0RkF2cDE3OWE3cDJaQUszVTE1dmNjVXM1T3dBVGpvTUFISysrbnZUT1c4dGxWNkdnVmJxN2ttL2RWdTd0TWZvZkx3Rm9nb1h6QzcvN2xiS3ZJSVVXS0JTUzIyOHB6NXRqN0dvQ0c3RTVWaXd2Zk9sR053VkI3cjV5VTNuNVVnTlhjOWlPVGZPcDg0b2FBTG42N2MrVjFwMWoxR29hQTFZenJWOVhuREU5dWZ1SEZXLytndWJLVm43KzVXK1h6bHJwdHA5bTB0SW1PM3RWMFRWaGFLNXlLZm5tcldXamY5TUpRUE9kdnF4dzF6Zksza3dMVFRGbmRuclhuZVhUbGhtc21zODJ6Y1g4dVlWLys2MnUxU3RzWGpndTJVSDBSOThzWndkVVFnNXMxcnhNNno3NmpOaU4xNVlLdGpGTVhMR1EzUFRaVW5ZUWRYblBjMjVjQk03WFp5NHFucjRzdmZlQnludTdmVGNJak5maUJVZGZ0bWppbnpjQnlOM2lCWVUvL0ViWEV4dXJEejVjSFJtVkFmZ2syYW56WjY4b1hucGgwWk9WTFNBQXJaRHR5cDllWHp4bmRlRytIMWRlZmQwdG92RHJyVG16Y1BQMXBUN3ZlR2dWQVdpZHZ0NzBkNzlTM3Y1ZTdTZVBWcmU4S1FQd0M2dk9LRnkxb2JqMFpHcytMU1VBclpidDRuZDhyYkI3NzlFTXZQeGFyVzVOaU1DeWsrTnpWeGV2M0ZCWU9NL1FQd1VFWUdwa3UvdHRYeW9jT0ZUL2Z5L1ZubnVodXYrQURoRExuRm5wQld1TDY4NHB6T3EzNERObEJHQXFaYnYrMVJ1SzJjL2IyK3NiTjFYZWZLZCthRkFKV3N2ZzAxb0RmZWtaeXdzWHJpMmN1c1NVZitvSlFGdFl2alJkdnZUbzZ5T0dodXJiZDlXejZ3VHY3YXJ2ZlY4UDZIajl2ZW44dWVuSmk5SnM4WFBKNHJSbnB1UzJFUUZvTHowOTZWa3JzcDlqazZQUnNlVDlmZlc5KzJyN0RpUkhqdFJIUnBLUjBXUjB0RDR5bHRRNy8rcEJyWlptd1J2NnNINWtKQWxvV25mU015UE5QdkZDb2VNL3lqUk51OHRKVjFmYTNYMzAyMXBtVEU5bkR5VHo1aFRtemttN3ZCZXJqUWxBVzhzT25zVUwwOFVMVC9CM1lIMTBwUDdXdHZyV3Q2c3Z2VlliSGs1T1lObUlmODdxZE1YcHhlVkwwdW5UeklXWllnTEExTXVHd2pWblpqK0Y2NitxLytUUjZ1UFBWS3N0dTB1MlZaUHZZakhac0w1MHpXVUZMemFnZlFnQWJXUmFkM3JqTmFVTDF4YS9mYy9ZQndkYk1qYTNaRFRPVmtKdS8ycDV6bXhEUCszRmhYamFUbmJOOEs0N3k4dE9hY2x3bVg5bFRsdWEvc0h0Um4vYWtRRFFqcktyaVAvbTYxMW5ucEgvL3BuenNMenFqTUx2L2FzdXkvMjBKd0dnZmQzNnhkSzhPVGtQblhtZUFXVC84dGwvUWdMdFNnQm9YOTFkNloyL1U1NCtMZWxFTTZZbmQ5N3FYZmEwTlFHZ3JRMzBwemRjM1pHVDZNOWRXeDdvTS9yVDFnU0FkbmZCMmtKdlQ5SlpCdnFTODg0Mit0UHVCSUIyVnl5a0Y2M3JzRWZoMXA5Znl2NjFFMmh2QWtBSE9HdGxod1hnckJWR2Z6cUFBTkFCRmk5TSt6cG5GV2hXZjdKd3ZpT0xEbUEzcFRNczZaenZpbHB5OGduKzdpWk9HRzVTcGpOMDBIWGduazY3WkUxWXpnRG9ETDA5K2V5ck9helY5ODlNb0NNNEE2QXo1SEVOb0xzcnFlWHdKUERNR2E0QTB4a0VnTTZReHpkSjlmZWxsV3JTZEwyOUNYUUVBYUF6NUhFRzBOK2JqbzAxL3hTZ3I4ZktLcDNCbmtwbldEQXZMVFoxYjEwNEwwM1RvOTlpT1Bla1pwNWJsRXJKL0hrSmRBUUJvRE9VeStuSzA1dTV1NjQ1ODlodlc3T3FtYjkyOVJtRlV0RTFBRHFEQU5BeExyMndhZmZYWnljVG56cnYyRys3NVB4aTJyd1IrOVByUFFSQXh4QUFPc2FLMHdwTEZqZG5xRjUvZm5HZy85aXZ5djV3MGZuTk9SRE9XRlk0ZFlsamlvNWhaNldUWEg5VkUyNWJLQldUcXpaOGJKNSs5V1dscGx4Z3VPNXEwMzg2aVFEUVNVNWJWcmo4MHVOdHdDMWZLUFgxZk94TUl2dS9YNzdwZUgvdE5aY1ZUMW5rZ0tLVDJGL3BNRGRjVlZ4LzN1UW4ydi9pdXRJNXEzN04zNzd1bk9MblB6djVCbHg4UWVIYXk5MVVUWWRKZCswNWtFQ25lZmp4eW84Zm10aERYS1ZTY3R1WFNxdFhmRkk4WHR4Yy9jSDlsUWs5SFpaZFFQNnR5MHRYYnJENFErY1JBRHJWYTF1cjkvMjRldkR3dUo3a1dqUS8vZkxueTRzWE5MNkd2SE4zL2E5L05MWnJ6N2grN2NCQThzWHJ5MmVlN2t5YWppUUFkTGJIbnE0K3RyRjY0T0J2SEs4WExVaXZ1S1M0ZHMzRVp1Z3Z2Rko5K01ucXJwLzl4bDg3ZXlDOTdPSmlFKzlNaGRZVEFFNEVlL2JXWG4rN3Z2OUFmV2lvL3RGSHlZeWV0SGRHTW5kT3VtWmxvYTkzOG5lT1pxY1htN2ZXM3Q5WEgvd3dHUjZ1ejVpVzlQU2tjMmFuSzVZWDVzLzF0QmNkVHdBQWdySjJDUkNVQUFBRUpRQUFRUWtBUUZBQ0FCQ1VBQUFFSlFBQVFRa0FRRkFDQUJDVUFBQUVKUUFBUVFrQVFGQUNBQkNVQUFBRUpRQUFRUWtBUUZBQ0FCQ1VBQUFFSlFBQVFRa0FRRkFDQUJDVUFBQUVKUUFBUVFrQVFGQUNBQkNVQUFBRUpRQUFRUWtBUUZBQ0FCQ1VBQUFFSlFBQVFRa0FRRkFDQUJDVUFBQUVKUUFBUVFrQVFGQUNBQkNVQUFBRUpRQUFRUWtBUUZBQ0FCQ1VBQUFFSlFBQVFRa0FRRkFDQUJDVUFBQUVKUUFBUVFrQVFGQUNBQkNVQUFBRUpRQUFRUWtBUUZBQ0FCQ1VBQUFFSlFBQVFRa0FRRkFDQUJDVUFBQUVKUUFBUVFrQVFGQUNBQkNVQUFBRUpRQUFRUWtBUUZBQ0FCQ1VBQUFFSlFBQVFRa0FRRkFDQUJDVUFBQUVKUUFBUVFrQVFGQUNBQkNVQUFBRUpRQUFRUWtBUUZBQ0FCQ1VBQUFFSlFBQVFRa0FRRkFDQUJDVUFBQUVKUUFBUVFrQVFGQUNBQkNVQUFBRUpRQUFRUWtBUUZBQ0FCQ1VBQUFFSlFBQVFRa0FRRkFDQUJDVUFBQUVKUUFBUVFrQVFGQUNBQkNVQUFBRUpRQUFRUWtBUUZBQ0FCQ1VBQUFFSlFBQVFRa0FRRkFDQUJDVUFBQUVKUUFBUVFrQVFGQUNBQkNVQUFBRUpRQUFRUWtBUUZBQ0FCQ1VBQUFFSlFBQVFRa0FRRkFDQUJEVS93Y0FBUC8vN2M0emZRQUFBQVpKUkVGVUF3QTlkWm51QVNnZmhRQUFBQUJKUlU1RXJrSmdnZz09IiwgInNpemVzIjogIjUxMng1MTIiLCAidHlwZSI6ICJpbWFnZS9wbmciLCAicHVycG9zZSI6ICJhbnkifV19"><style>
 /* 0.7.39, isolated component styles. */
 .asfar39-icon {
   display: inline-grid;
@@ -11684,7 +11854,37 @@ body.dark-mode #notebook39 .nb41-card,
         }
       }
     };
-    ctx2.openDownloadDb = () => window.asfarSafeDb.get(ctx2.DOWNLOAD_DB_NAME,1,db=>{if(!db.objectStoreNames.contains(ctx2.DOWNLOAD_STORE))db.createObjectStore(ctx2.DOWNLOAD_STORE,{keyPath:"id"});});
+    ctx2.openDownloadDb = function() {
+      if (ctx2.downloadDbPromise) return ctx2.downloadDbPromise;
+      ctx2.downloadDbPromise = new Promise((resolve, reject) => {
+        if (!window.indexedDB) return reject(new Error("\u0627\u0644\u0645\u062A\u0635\u0641\u062D \u0644\u0627 \u064A\u062F\u0639\u0645 \u0627\u0644\u062A\u062E\u0632\u064A\u0646 \u0627\u0644\u0645\u062D\u0644\u064A IndexedDB"));
+        const req = indexedDB.open(ctx2.DOWNLOAD_DB_NAME, 1);
+        req.onupgradeneeded = () => {
+          const db = req.result;
+          if (!db.objectStoreNames.contains(ctx2.DOWNLOAD_STORE))
+            db.createObjectStore(ctx2.DOWNLOAD_STORE, {
+              keyPath: "id"
+            });
+        };
+        req.onsuccess = () => { const db = req.result; db.onversionchange = () => { try { db.close(); } catch {} ctx2.downloadDbPromise = null; }; db.onclose = () => { ctx2.downloadDbPromise = null; }; resolve(db); };
+        req.onerror = () => reject(req.error || new Error("\u062A\u0639\u0630\u0631 \u0641\u062A\u062D \u0642\u0627\u0639\u062F\u0629 \u0627\u0644\u062A\u0646\u0632\u064A\u0644\u0627\u062A"));
+      });
+      ctx2.downloadDbPromise.catch(() => { ctx2.downloadDbPromise = null; }); /* 0.10.8: فشل عابر لا يعطّل التنزيلات حتى إعادة التحميل */
+      return ctx2.downloadDbPromise;
+    };
+    /* 0.10.8: دمج سجلات التنزيل في دفعات صغيرة (عنصر الملف يكتب فوق المطابق) دون قراءة المكتبة كلها في الذاكرة. */
+    ctx2.mergeDownloadedRecords = async function(records) {
+      const rows = (records || []).filter((x) => x && x.id != null);
+      for (let i = 0; i < rows.length; i += 4) {
+        const db = await ctx2.openDownloadDb();
+        await new Promise((resolve, reject) => {
+          const tx = db.transaction(ctx2.DOWNLOAD_STORE, "readwrite"), st = tx.objectStore(ctx2.DOWNLOAD_STORE);
+          rows.slice(i, i + 4).forEach((r) => st.put(r));
+          tx.oncomplete = resolve; tx.onerror = () => reject(tx.error); tx.onabort = () => reject(tx.error || new Error("تعذر حفظ التنزيلات"));
+        });
+        await new Promise((r) => setTimeout(r, 0));
+      }
+    };
     ctx2.dbGetTranslation = async function(id) {
       const db = await ctx2.openDownloadDb();
       return new Promise((resolve, reject) => {
@@ -11931,7 +12131,7 @@ body.dark-mode #notebook39 .nb41-card,
           createdAt: (/* @__PURE__ */ new Date()).toISOString(),
           localStorage: local,
           translations: await ctx2.readAllDownloadedRecords(),
-          church: await (async()=>{const db=await churchDbPromise();if(!db)throw new Error("تعذر قراءة قاعدة بيانات التقليد الكنسي");return {schema:"asfar-church-data",version:CHURCH_BACKUP_VERSION,stores:await churchReadStores(db)};})()
+          church: await (async()=>{const db=await churchDbPromise;if(!db)throw new Error("تعذر قراءة قاعدة بيانات التقليد الكنسي");return {schema:"asfar-church-data",version:CHURCH_BACKUP_VERSION,stores:await churchReadStores(db)};})()
         };
         window.asfarBackupFilter(payload, sel101);
         prog.set(10, "تجميع الملفات");
@@ -11988,7 +12188,7 @@ body.dark-mode #notebook39 .nb41-card,
         createdAt: new Date().toISOString(),
         localStorage: local,
         translations: await (async () => { const t = await ctx2.readAllDownloadedRecords(); await new Promise((r) => setTimeout(r, 0)); return t; })(),
-        church: await (async () => { const db = await churchDbPromise(); if (!db) throw new Error("تعذر قراءة قاعدة بيانات التقليد الكنسي"); return { schema: "asfar-church-data", version: CHURCH_BACKUP_VERSION, stores: await churchReadStores(db) }; })()
+        church: await (async () => { const db = await churchDbPromise; if (!db) throw new Error("تعذر قراءة قاعدة بيانات التقليد الكنسي"); return { schema: "asfar-church-data", version: CHURCH_BACKUP_VERSION, stores: await churchReadStores(db) }; })()
       };
       await new Promise((r) => setTimeout(r, 0));
       const prog = window.asfarProg.start("نسخة احتياطية تلقائية قبل الاستبدال");
@@ -12000,26 +12200,24 @@ body.dark-mode #notebook39 .nb41-card,
         a.download = `asfar-backup-auto-${tag}-${new Date().toISOString().slice(0, 19).replace(/[:T]/g, "-")}.zip`;
         document.body.appendChild(a); a.click(); a.remove();
         setTimeout(() => URL.revokeObjectURL(url), 120000);
-        prog.finish("تم تجهيز النسخة التلقائية وطلب تنزيلها (" + (blob.size / 1048576).toFixed(1) + " م.ب) وبدأ تنزيلها", true, false);
+        prog.finish("تم حفظ النسخة التلقائية (" + (blob.size / 1048576).toFixed(1) + " م.ب) وبدأ تنزيلها", true, false);
       } catch (e) {
         prog.finish("فشلت النسخة التلقائية، لم يتغير شيء", false, false);
         throw new Error("فشلت النسخة الاحتياطية التلقائية فتوقف الاستيراد ولم يتغير شيء: " + (e.message || e));
       }
     };
     ctx2.importAsfarBackup = async function(file) {
-      if(window.asfarImportInvocation||window.asfarRecoveryBlocked){alert("توجد عملية معلقة. أنهِ الاسترجاع أو أعد تحميل الصفحة أولًا.");return;}
-      window.asfarImportInvocation=true;
       const status = document.getElementById("database-backup-status");
-      let prog = null, idbRes = null, recoveryStarted=false;
+      let prog = null, idbRes = null;
+      let rollbackLocal=null, rollbackTranslations=null,rollbackLexicons=null,rollbackChurch=null,rollbackNotebook=null;
       try {
         if (!file) return;
-        window.asfarImportEnsureIdle?.();
         const rp = window.asfarProg.start("قراءة ملف النسخة"); rp.set(5, "جارٍ قراءة الملف (" + Math.round(file.size / 1048576) + " م.ب)");
         let data, headEnd = 0; try { const hd = await window.asfarReadBackupHead(file); data = hd.data; headEnd = hd.end; rp.set(60, "تحليل المحتوى"); await new Promise((r) => setTimeout(r, 30)); } finally { rp.end(); }
         validateBackup37(data);
         if(data.notebook)window.asfarNotebook39.validateBackup(data.notebook);
         const sel101 = await window.asfarBackupPick("import", data); if (!sel101) return;
-        await window.asfarBackupPrepare(data, sel101, { tr: () => ctx2.readAllDownloadedRecords(), lex: readLexical37, nb: () => window.asfarNotebook39.backup(), church: async () => { const db = await churchDbPromise(); return db ? { schema: "asfar-church-data", version: CHURCH_BACKUP_VERSION, stores: await churchReadStores(db) } : null; } });
+        await window.asfarBackupPrepare(data, sel101, { tr: () => ctx2.readAllDownloadedRecords(), lex: readLexical37, nb: () => window.asfarNotebook39.backup(), church: async () => { const db = await churchDbPromise; return db ? { schema: "asfar-church-data", version: CHURCH_BACKUP_VERSION, stores: await churchReadStores(db) } : null; } });
         if (data.format !== "asfar-backup" || !data.localStorage || !Array.isArray(data.translations))
           throw new Error("\u0645\u0644\u0641 \u0627\u0644\u0646\u0633\u062E\u0629 \u063A\u064A\u0631 \u0635\u0627\u0644\u062D \u0623\u0648 \u0644\u064A\u0633 \u0646\u0633\u062E\u0629 \u0645\u0646 \u0623\u0633\u0641\u0627\u0631.");
         const validatedChurch = Object.prototype.hasOwnProperty.call(data,"church") ? validateChurchBackup(data.church) : null;
@@ -12055,18 +12253,26 @@ body.dark-mode #notebook39 .nb41-card,
         if (mode === "replace") {
           const go = await ctx2.asfarDecisionModal({
             title: "تنبيه: الاستبدال يمسح بياناتك الحالية",
-            body: "سيتم حذف كل بيانات أسفار الموجودة الآن على هذا الجهاز (الملاحظات والتظليل والمحفوظات والتنزيلات وملفات المكتبة حسب ما اخترته) ثم وضع محتوى الملف مكانها. قبل أي تعديل يفحص التطبيق الملف كاملًا ويحفظ سجل استرجاع محليًا لمحتويات الجهاز. إن فشل الفحص أو الحفظ يتوقف. السجل ليس بديلًا عن الاحتفاظ بالنسخة الأصلية خارج المتصفح. أغلق كل نوافذ أسفار الأخرى، بما فيها الإصدارات القديمة، قبل المتابعة.",
+            body: "سيتم حذف كل بيانات أسفار الموجودة الآن على هذا الجهاز (الملاحظات والتظليل والمحفوظات والتنزيلات وملفات المكتبة حسب ما اخترته) ثم وضع محتوى الملف مكانها. قبل أي حذف سيصنع التطبيق نسخة احتياطية تلقائية ويحفظها على جهازك، وإذا فشلت النسخة التلقائية يتوقف الاستيراد ولا يتغير شيء.",
             warning: "إذا أردت إبقاء ما عندك وإضافة محتوى الملف فقط، ارجع واختر \u00ABإضافة البيانات المستوردة إلى البيانات الحالية\u00BB.",
             choices: [
-              { label: "فحص وحفظ سجل استرجاع ثم استبدال", value: "go", primary: true },
+              { label: "نسخة احتياطية تلقائية ثم استبدال", value: "go", primary: true },
+              { label: "استبدال سريع بدون نسخة تلقائية (عندي نسخة بالفعل)", value: "fast" },
               { label: "إلغاء", value: null }
             ]
           });
-          if (go !== "go") return;
-          status.textContent = "جارٍ صنع النسخة الاحتياطية التلقائية قبل الاستبدال...";
-          // Durable verified journal below replaces the unconfirmed download as the safety gate.
+          if (go !== "go" && go !== "fast") return;
+          if (go === "go") {
+            status.textContent = "جارٍ صنع النسخة الاحتياطية التلقائية قبل الاستبدال...";
+            await ctx2.autoSafetyBackup("before-replace");
+          }
         } else if (!confirm("ستتم إضافة بيانات النسخة إلى البيانات الحالية، مع دمج القوائم وتحديث العناصر المتطابقة. هل تريد المتابعة؟")) return;
-        await window.asfarImportRecovery.prepare(file,headEnd,data,sel101);window.asfarImportRecovery.expectedChurch(validatedChurch);recoveryStarted=true;recoveryStarted=true;
+        rollbackLocal = {};
+        for(let i=0;i<localStorage.length;i++){const key=localStorage.key(i);if(key!==null)rollbackLocal[key]=localStorage.getItem(key);}
+        rollbackTranslations = data.__keepTr ? null : await ctx2.readAllDownloadedRecords();
+        rollbackLexicons=await readLexical37();
+        if(data.notebook)rollbackNotebook=await window.asfarNotebook39.backup();
+        {const db=await churchDbPromise;if(db)rollbackChurch={schema:"asfar-church-data",version:CHURCH_BACKUP_VERSION,stores:await churchReadStores(db)};}
         status.textContent = "\u062C\u0627\u0631\u064D \u0627\u0633\u062A\u0639\u0627\u062F\u0629 \u0627\u0644\u0628\u064A\u0627\u0646\u0627\u062A...";
         prog = window.asfarProg.start("استيراد النسخة الاحتياطية"); prog.set(10, "استعادة الإعدادات والترجمات");
         const incoming = Object.entries(data.localStorage).filter(
@@ -12086,7 +12292,7 @@ body.dark-mode #notebook39 .nb41-card,
           const preservedEntries = Object.entries(preserved);
           for (let i = 0; i < preservedEntries.length; i++) { const [k, v] = preservedEntries[i]; localStorage.setItem(k, v); }
           await new Promise((r) => setTimeout(r, 0));
-          await ctx2.replaceDownloadedRecords(data.translations);
+          if (!data.__keepTr) await ctx2.replaceDownloadedRecords(data.translations);
         } else {
           for (let i = 0; i < incoming.length; i++) {
             const [k, v] = incoming[i];
@@ -12099,11 +12305,8 @@ body.dark-mode #notebook39 .nb41-card,
             }
             if (i % 25 === 24) await new Promise((r) => setTimeout(r, 0));
           }
-          const current = await ctx2.readAllDownloadedRecords(), map = new Map(current.map((x) => [x.id, x]));
-          data.translations.forEach((x) => {
-            if (x && x.id != null) map.set(x.id, x);
-          });
-          await ctx2.replaceDownloadedRecords([...map.values()]);
+          /* 0.10.8: الدمج يكتب عناصر الملف فوق الموجود مباشرة، دون قراءة كل التنزيلات الحالية وإعادة كتابتها */
+          if (data.translations.length) await ctx2.mergeDownloadedRecords(data.translations);
         }
         prog.set(25, "استعادة النوتة والمعاجم والتقليد الكنسي");
         if(data.notebook)await window.asfarNotebook39.importBackup(data.notebook,mode==="replace");
@@ -12115,19 +12318,33 @@ body.dark-mode #notebook39 .nb41-card,
         let verifyNote = "", verifyOk = true;
         try {
           const v = await ctx2.verifyDownloadedRecords(expectedIds);
-          if (v.missing.length) { verifyOk = false; verifyNote = " تنبيه بعد التحقق: " + v.missing.length + " عنصر من عناصر الملف لم يُوجد في المكتبة بعد الاستيراد."; }
+          if (data.__keepTr) verifyNote = " التنزيلات الحالية بقيت كما هي (" + v.rows + " عنصر).";
+          else if (v.missing.length) { verifyOk = false; verifyNote = " تنبيه بعد التحقق: " + v.missing.length + " عنصر من عناصر الملف لم يُوجد في المكتبة بعد الاستيراد."; }
           else verifyNote = " تم التحقق من المكتبة فعلًا: كل عناصر الملف (" + expectedIds.length + ") موجودة، و" + v.withText + " عنصرًا في المكتبة بنصوص غير فارغة.";
         } catch (ve) { verifyOk = false; verifyNote = " تعذّر التحقق من المكتبة بعد الاستيراد: " + (ve.message || ve); }
-        if(!verifyOk)throw new Error(verifyNote);
-        await window.asfarImportRecovery.complete();
         status.textContent = "\u062A\u0645 \u0627\u0644\u0627\u0633\u062A\u064A\u0631\u0627\u062F \u0628\u0646\u062C\u0627\u062D (" + templateText(data.translations.length) + " \u062A\u0631\u062C\u0645\u0629)." + verifyNote + " \u0623\u0639\u062F \u062A\u062D\u0645\u064A\u0644 \u0627\u0644\u0635\u0641\u062D\u0629 \u0644\u062A\u0637\u0628\u064A\u0642 \u0627\u0644\u0628\u064A\u0627\u0646\u0627\u062A.";
-        prog.finish("تم الاستيراد بنجاح" + (idbRes ? " مع " + idbRes.total + " عنصر من ملفات التطبيق" + (idbRes.skipped ? " (تخطي " + idbRes.skipped + " عنصر لعدم وجود مخزنه)" : "") : "") + "." + verifyNote + (verifyOk ? " أعد تحميل التطبيق لتطبيق كل البيانات." : " راجع صفحة قاعدة البيانات قبل إعادة التحميل."), verifyOk, true);
+        try { await window.asfarIdb?.flushNow?.(); } catch {}
+        try { await ctx2.loadDownloadedVersions?.(); } catch {}
+        try { localStorage.setItem("asfar_import_done_v1", String(Date.now())); } catch {}
+        prog.finish("تم الاستيراد بنجاح" + (idbRes ? " مع " + idbRes.total + " عنصر من ملفات التطبيق" + (idbRes.skipped ? " (تخطي " + idbRes.skipped + " عنصر لعدم وجود مخزنه)" : "") : "") + "." + verifyNote + (verifyOk ? " سيُعاد تحميل التطبيق تلقائيًا خلال ثوانٍ لتظهر كل البيانات." : " راجع صفحة قاعدة البيانات قبل إعادة التحميل."), verifyOk, true);
+        if (verifyOk) setTimeout(() => { if (window.asfarProg.el) location.reload(); }, 3500);
       } catch (e) {
-        const result=recoveryStarted?await window.asfarImportRecovery.failed(e):"توقف قبل تعديل محتوى الجهاز: "+e.message;
-        status.textContent=result;
-        window.asfarProg.el?window.asfarProg.finish(result,false,false):0;
-
-      } finally {window.asfarImportInvocation=false;}
+        let rollbackMessage="";
+        try {
+          if(rollbackLocal){
+            const allKeys = Object.keys(localStorage);
+            for(let i=0;i<allKeys.length;i++){localStorage.removeItem(allKeys[i]);if(i%60===59)await new Promise((r)=>setTimeout(r,0));}
+            const rbEntries = Object.entries(rollbackLocal);
+            for(let i=0;i<rbEntries.length;i++){const [key,value]=rbEntries[i];localStorage.setItem(key,value);if(i%60===59)await new Promise((r)=>setTimeout(r,0));}
+            if(rollbackTranslations)await ctx2.replaceDownloadedRecords(rollbackTranslations);
+            if(rollbackLexicons)await writeLexical37(rollbackLexicons,true);
+            if(rollbackNotebook)await window.asfarNotebook39.importBackup(rollbackNotebook,true);
+            if(rollbackChurch)await churchApplyBackup(validateChurchBackup(rollbackChurch),"replace");
+          }
+        } catch(rollbackError){rollbackMessage=" وتعذر إكمال التراجع: "+(rollbackError.message||rollbackError);}
+        status.textContent = "\u062A\u0639\u0630\u0631 \u0627\u0633\u062A\u064A\u0631\u0627\u062F \u0627\u0644\u0646\u0633\u062E\u0629: " + (e.message || e) + rollbackMessage;
+        window.asfarProg.el ? window.asfarProg.finish("تعذر الاستيراد: " + (e.message || e) + rollbackMessage + (idbRes === null && prog ? " (ملفات المكتبة قد تكون استُعيدت جزئيًا؛ لا تراجع لها)" : ""), false, false) : 0;
+      }
     };
   }
 
@@ -18310,7 +18527,12 @@ ${surah?.name || ""} : ${ctx2.toArNum(ctx2.quranAyah)}` : "\u0627\u062E\u062A\u0
   const CHURCH_STORE_NAMES=Object.freeze(["downloads","highlights","notes","meta"]);
   const churchReaderHiddenStyle=document.createElement("style");churchReaderHiddenStyle.textContent="#church-reader-tools[hidden],#church-highlight-colors[hidden]{display:none!important}";document.head.append(churchReaderHiddenStyle);
   const CHURCH_BACKUP_VERSION=1;
-  const churchDbPromise=()=>window.asfarSafeDb.get("asfar_church_library_v1",2,db=>{for(const name of CHURCH_STORE_NAMES)if(!db.objectStoreNames.contains(name))db.createObjectStore(name,{keyPath:"key"});});
+  const churchDbPromise=new Promise((resolve,reject)=>{
+    if(!("indexedDB" in window)){resolve(null);return;}
+    const request=indexedDB.open("asfar_church_library_v1",2);
+    request.onupgradeneeded=()=>{const db=request.result;for(const name of CHURCH_STORE_NAMES)if(!db.objectStoreNames.contains(name))db.createObjectStore(name,{keyPath:"key"});};
+    request.onsuccess=()=>resolve(request.result);request.onerror=()=>reject(request.error);
+  });
   const churchEsc=value=>String(value??"").replace(/[&<>"']/g,ch=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[ch]));
   const churchGroupKey=row=>row.sources[0]||"other";
   const churchLegacyGroupName=key=>({'church-batch6':'الدفعة السادسة · PL','church-batch7':'الدفعة السابعة · PL','church-batch8':'الدفعة الثامنة · PL','church-batch9':'الدفعة التاسعة · يوناني وقبطي','church-batch11':'استكمال البطاقات المعلقة · 0.7.18/19','church-batch10':'الدفعة العاشرة · سرياني وصلوات','church-batch2':'الدفعة الثانية · CCEL','church-batch3':'الدفعة الثالثة · Pearse','church-batch4':'الدفعة الرابعة · CSEL','church-batch5':'الدفعة الخامسة · PL'}[key])||(key==='ccel-batch1'?'الدفعة الأولى · ANF01–08':CHURCH_SOURCE_LABELS[key]||key);
@@ -18437,7 +18659,7 @@ ${surah?.name || ""} : ${ctx2.toArNum(ctx2.quranAyah)}` : "\u0627\u062E\u062A\u0
      return normalized;
    }
    async function churchApplyBackup(normalized,mode){
-     const db=await churchDbPromise();if(!db)throw new Error("IndexedDB غير متاح");
+     const db=await churchDbPromise;if(!db)throw new Error("IndexedDB غير متاح");
      await new Promise((resolve,reject)=>{
        const tx=db.transaction(["downloads","meta"],"readwrite");
        for(const name of ["downloads","meta"]){const store=tx.objectStore(name);if(mode==="replace")store.clear();for(const item of normalized[name])store.put(item);}
@@ -18658,7 +18880,7 @@ ${surah?.name || ""} : ${ctx2.toArNum(ctx2.quranAyah)}` : "\u0627\u062E\u062A\u0
      if(changed)try{churchWriteSharedAnnotations(highlights,notes,dates,topics,ledger);}catch(error){console.warn("تعذر نقل بعض التعليقات الكنسية القديمة؛ بقيت نسخة التوافق محفوظة.",error);}
    }
    async function churchMigrateLegacyAnnotations(){
-     const db=await churchDbPromise();if(!db)return;
+     const db=await churchDbPromise;if(!db)return;
      const marker=localStorage.getItem("asfar_church_legacy_annotations_copied_v1");if(marker)return;
      try{
        const [highlights,notes]=await Promise.all(["highlights","notes"].map(name=>new Promise((resolve,reject)=>{const tx=db.transaction(name,"readonly"),r=tx.objectStore(name).getAll();r.onsuccess=()=>resolve(r.result||[]);r.onerror=()=>reject(r.error);})));
@@ -23991,7 +24213,18 @@ const WORKSPACES_KEY = 'asfar_account_workspaces_v1';
     if (parsed.v !== 1 || !parsed.accounts || typeof parsed.accounts !== 'object') { const err = new Error('مساحات الحسابات غير صالحة.'); err.__wsParse = true; throw err; }
     return parsed;
   }
-  function wsOpenDb(){return window.asfarSafeDb.get(WS_DB,1,d=>{if(!d.objectStoreNames.contains(WS_STORE))d.createObjectStore(WS_STORE);});}
+  function wsOpenDb() {
+    if (wsDbPromise) return wsDbPromise;
+    wsDbPromise = new Promise((resolve, reject) => {
+      const req = indexedDB.open(WS_DB, 1);
+      req.onupgradeneeded = () => { req.result.createObjectStore(WS_STORE); };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error);
+      req.onblocked = () => reject(new Error('قاعدة مساحات الحسابات محجوبة من نافذة أخرى. أغلق النوافذ الأخرى للتطبيق وحاول مجددًا.'));
+    });
+    wsDbPromise.catch(() => { wsDbPromise = null; });
+    return wsDbPromise;
+  }
   async function wsReadIdb() {
     const db = await wsOpenDb();
     return new Promise((resolve, reject) => {
@@ -24012,7 +24245,7 @@ const WORKSPACES_KEY = 'asfar_account_workspaces_v1';
     const back = await wsReadIdb();
     if (back !== text) throw new Error('فشل التحقق من حفظ مساحات الحسابات بعد كتابتها.');
   }
-  /* 0.10.8: حفظ بقايا متعارضة بلا فقد — لا كتابة فوق أي خانة مشغولة أبدًا، ولا نسخة جديدة إن كان نفس المحتوى محفوظًا،
+  /* 0.10.7: حفظ بقايا متعارضة بلا فقد — لا كتابة فوق أي خانة مشغولة أبدًا، ولا نسخة جديدة إن كان نفس المحتوى محفوظًا،
      وأي فشل (خانات ممتلئة أو حصة التخزين) يرمي خطأً للمتصل حتى لا تُحذف البقايا المصدر قبل نجاح الحفظ. */
   const WS_ORPHAN_MAX = 20;
   function wsOrphanKey(i) { return WORKSPACES_KEY + (i === 1 ? '.orphan' : '.orphan.' + i); }
@@ -24026,7 +24259,7 @@ const WORKSPACES_KEY = 'asfar_account_workspaces_v1';
     if (!free) throw new Error('سجل نسخ البقايا ممتلئ (' + WS_ORPHAN_MAX + ').');
     localStorage.setItem(wsOrphanKey(free), text); /* قد يرمي عند امتلاء الحصة — يصل الخطأ للمتصل كما هو */
   }
-  /* 0.10.8: حذف البقايا يجب أن يشمل مرآة IndexedDB (طبقة 0.8.2) وإلا أعادت إحياء المفتاح عند الإقلاع التالي. */
+  /* 0.10.7: حذف البقايا يجب أن يشمل مرآة IndexedDB (طبقة 0.8.2) وإلا أعادت إحياء المفتاح عند الإقلاع التالي. */
   async function wsForgetStraggler() {
     try { localStorage.removeItem(WORKSPACES_KEY); } catch (e) {}
     try { if (window.asfarIdb && typeof window.asfarIdb.forget === 'function') await window.asfarIdb.forget(WORKSPACES_KEY); } catch (e) {}
@@ -24063,7 +24296,7 @@ const WORKSPACES_KEY = 'asfar_account_workspaces_v1';
             }
             if (changed) { const merged = JSON.stringify(idbReg); await wsWriteIdb(merged); text = merged; }
             /* تعارض قيم لنفس الحساب: النسختان محفوظتان — IDB يبقى المرجع، والبقايا تُحفظ كاملة تحت مفتاح منفصل.
-               0.10.8: إغلاق آمن — تُحذف البقايا المصدر فقط بعد نجاح حفظ نسختها؛ فشل الحفظ يُبقيها لمحاولة الإقلاع التالي. */
+               0.10.7: إغلاق آمن — تُحذف البقايا المصدر فقط بعد نجاح حفظ نسختها؛ فشل الحفظ يُبقيها لمحاولة الإقلاع التالي. */
             let orphanSaved = true;
             if (conflict) { try { wsPreserveOrphan(ls); } catch (e) { orphanSaved = false; } }
             if (orphanSaved) { await wsForgetStraggler(); }
@@ -24112,7 +24345,6 @@ const WORKSPACES_KEY = 'asfar_account_workspaces_v1';
     localStorage.setItem(ACCOUNT_KEY,JSON.stringify({id:state.id,name:state.name,username:state.username||''}));
   }
   function ensureIdle() {
-    if(window.asfarImportBusy||window.asfarRecoveryBlocked)throw new Error("انتظر إنهاء الاستيراد أو استرجاع العملية المعلقة أولًا.");
     if(window.asfarNotes45 && !window.asfarNotes45.draft())throw new Error("احفظ مسودة النوتة أو صدّرها قبل تبديل الحساب.");
     if(syncRunning37)throw new Error("انتظر اكتمال مزامنة الحساب قبل التبديل أو الاستيراد.");
     if(window.asfarNotebook39?.dirty())throw new Error("احفظ تعديلات المفكرة قبل تبديل الحساب أو الاستيراد.");
@@ -24193,7 +24425,6 @@ const WORKSPACES_KEY = 'asfar_account_workspaces_v1';
       render();await syncPersonal37();$('profile-username-notice').style.color='var(--text-muted)';$('profile-username-notice').textContent='تم حفظ بيانات الملف على هذا الجهاز. راجع حالة المزامنة أدناه للتأكد من وصولها للحساب.';
     } finally {setBusy(false);}
   }
-  window.asfarImportEnsureIdle=ensureIdle;
   window.asfarCloudActions={saveProfile,switchAccount,guest:guestWorkspace,addAccount:async()=>{await guestWorkspace();$('cloud-password').focus();},openLogin:()=>{$('cloud-password').focus();}};
 
   const b64u = {
@@ -24445,7 +24676,6 @@ const WORKSPACES_KEY = 'asfar_account_workspaces_v1';
     applyPersonal(safe,'replace',false);
   }
   async function syncPersonal37(initial=false){
-    if(window.asfarImportBusy||window.asfarRecoveryBlocked)return;
     if(state.rotating39||syncRunning37||!state.token||owner!==state.id)return;
     if(state.expiresAt<=Date.now()){syncStatus37('انتهت جلسة الحساب. سجّل الدخول مجددًا لإكمال مزامنة الصورة والبيانات.',true);return;}
     const identity=state.id;syncRunning37=true;syncStatus37('جارٍ مزامنة البيانات الشخصية…');
@@ -26066,7 +26296,14 @@ window.asfarNotebook39PrintCSS="@page {\n  size: A4;\n  margin: 0;\n}\n* {\n  bo
     quick: false,
   };
   const typing43 = { color: null, highlight: null, bold: false, underline: false, size: null };
-  const db=()=>window.asfarSafeDb.get(KEYS.db,1,d=>{if(!d.objectStoreNames.contains("notes"))d.createObjectStore("notes",{keyPath:"id"});});
+  let database;
+  const db = () =>
+    (database ||= new Promise((resolve, reject) => {
+      const request = indexedDB.open(KEYS.db, 1);
+      request.onupgradeneeded = () => request.result.createObjectStore("notes", { keyPath: "id" });
+      request.onsuccess = () => resolve(request.result);
+      request.onerror = () => reject(request.error);
+    }));
   async function transact(mode, action) {
     const database = await db();
     return new Promise((resolve, reject) => {
@@ -31921,14 +32158,14 @@ const B48_ALIASES = {
     c.onerror = () => rej(c.error);
   });
   const localSnapshot = () => { const o = {}; for (let i = 0; i < localStorage.length; i++) { const k = localStorage.key(i); if (mine(k)) o[k] = localStorage.getItem(k); } return o; };
-  const getDb=()=>window.asfarSafeDb.get(DB,1,d=>{for(const n of ["kv","meta","backups"])if(!d.objectStoreNames.contains(n))d.createObjectStore(n);});
+  let dbp = null; const getDb = () => (dbp ||= open());
   const queue = new Map(); let timer = 0;
-  const forgotten = new Set(); /* 0.10.8: مفاتيح حُذفت عمدًا هذا الإقلاع — لا يعيد طابور المرآة إدخالها */
-  const flush = async (force=false) => {
-    timer = 0; if (window.asfarImportBusy&&!force) { timer=setTimeout(flush,400); return; } if (!queue.size) return;
+  const forgotten = new Set(); /* 0.10.7: مفاتيح حُذفت عمدًا هذا الإقلاع — لا يعيد طابور المرآة إدخالها */
+  const flush = async () => {
+    timer = 0; if (!queue.size) return;
     const batch = [...queue]; queue.clear();
     try { const db = await getDb(); await tx(db, "kv", "readwrite", (s) => { for (const [k, v] of batch) v === null ? s.delete(k) : s.put(v, k); }); window.asfarIdb.lastWrite = Date.now(); }
-    catch (e) { for(const [k,v] of batch)if(!queue.has(k))queue.set(k,v); console.warn("idb mirror", e); if(window.asfarImportBusy)throw e; }
+    catch (e) { console.warn("idb mirror", e); }
   };
   const push = (k, v) => { if (!mine(k) || forgotten.has(k)) return; queue.set(k, v); if (!timer) timer = setTimeout(flush, 400); };
   const ls = Storage.prototype, set0 = ls.setItem, rm0 = ls.removeItem, clr0 = ls.clear;
@@ -31958,13 +32195,11 @@ const B48_ALIASES = {
     await tx(db, "meta", "readwrite", (s) => s.put({ at: new Date().toISOString(), keys: Object.keys(snap).length }, "migrated"));
     return true;
   };
-  /* 0.10.8: نسيان نهائي لمفتاح — يزيله من طابور المزامنة ومن مخزن المرآة حتى لا يعيد restoreMissing إحياءه بعد حذفه. */
+  /* 0.10.7: نسيان نهائي لمفتاح — يزيله من طابور المزامنة ومن مخزن المرآة حتى لا يعيد restoreMissing إحياءه بعد حذفه. */
+  api.flushNow = async () => { if (timer) { clearTimeout(timer); timer = 0; } await flush(); };
+  addEventListener("pagehide", () => { if (queue.size) flush(); });
   api.forget = async (k) => { forgotten.add(k); queue.delete(k); try { const db = await getDb(); await tx(db, "kv", "readwrite", (s) => s.delete(k)); } catch (e) {} };
-  api.flushForImport=async()=>{await flush(true);if(queue.size)throw new Error("لم يكتمل حفظ المرآة");};
-  api.flushPending = async()=>{await flush(); if(queue.size)throw new Error("تعذر إتمام مزامنة التخزين المحلي");};
-  api.discardPending=()=>{queue.clear();clearTimeout(timer);timer=0;};
   api.restoreMissing = async () => {
-    if(await window.asfarRecoveryPending())return 0;
     const db = await getDb(), kv = await allKv(db); let n = 0;
     for (const [k, v] of Object.entries(kv)) if (mine(k) && localStorage.getItem(k) === null && typeof v === "string") { set0.call(localStorage, k, v); n++; }
     return n;
@@ -31979,10 +32214,8 @@ const B48_ALIASES = {
     try {
       const restored = await api.restoreMissing();
       if (restored && !sessionStorage.getItem("asfar_idb_reload_guard")) { sessionStorage.setItem("asfar_idb_reload_guard", "1"); api.status = "restored " + restored; location.reload(); return; }
-      if(await window.asfarRecoveryPending()){api.status="recovery pending";return;}
-      if(await window.asfarRecoveryPending()){api.status="recovery pending";return;}
       const first = await api.migrate();
-      if (!first) { const snap = localSnapshot(); for (const [k, v] of Object.entries(snap)) push(k, v); }
+      if (!first) { const snap = localSnapshot(), kv = await allKv(await getDb()); for (const [k, v] of Object.entries(snap)) if (kv[k] !== v) push(k, v); } /* 0.10.8: المختلف فقط */
       api.status = first ? "migrated" : "mirroring";
       sessionStorage.removeItem("asfar_idb_reload_guard");
     } catch (e) { api.status = "unavailable: " + e.message; }
@@ -35487,7 +35720,10 @@ html[data-palette=p5] body.dark-mode .neu-btn-accent,html[data-palette=p5] body.
   const wr = (k, v) => localStorage.setItem(k, JSON.stringify(v));
   /* ---- IndexedDB (blobs) ---- */
   const dbp = () => new Promise((res, rej) => { const N = ["img", "thumb", "book", "bthumb"], mkst = (r) => { for (const n of N) if (!r.result.objectStoreNames.contains(n)) r.result.createObjectStore(n); }; const r = indexedDB.open("asfar99"); r.onupgradeneeded = () => mkst(r); r.onsuccess = () => { const db = r.result; if (N.every((n) => db.objectStoreNames.contains(n))) return res(db); const v = db.version + 1; db.close(); const r2 = indexedDB.open("asfar99", v); r2.onupgradeneeded = () => mkst(r2); r2.onsuccess = () => res(r2.result); r2.onerror = () => rej(r2.error); }; r.onerror = () => rej(r.error); });
-  const tx = async (store, mode, fn) => { const d = await dbp(); return new Promise((res, rej) => { const t = d.transaction(store, mode), rq = fn(t.objectStore(store)); t.oncomplete = () => { d.close(); res(rq?.result); }; t.onerror = () => rej(t.error); t.onabort = () => rej(t.error); }); };
+  /* 0.10.8: اتصال واحد مشترك (كان يُفتح اتصال جديد لكل صورة مصغرة فتبطؤ المكتبة جدًا)، ويُغلق تلقائيًا إن طُلب إصدار أحدث (الاستيراد). */
+  let dbShared = null;
+  const dbc = () => (dbShared ||= dbp().then((d) => { d.onversionchange = () => { try { d.close(); } catch {} dbShared = null; }; d.onclose = () => { dbShared = null; }; return d; }, (e) => { dbShared = null; throw e; }));
+  const tx = async (store, mode, fn) => { let d = await dbc(), t; try { t = d.transaction(store, mode); } catch (e) { dbShared = null; d = await dbc(); t = d.transaction(store, mode); } return new Promise((res, rej) => { const rq = fn(t.objectStore(store)); t.oncomplete = () => res(rq?.result); t.onerror = () => rej(t.error); t.onabort = () => rej(t.error); }); };
   const bget = (s, k) => tx(s, "readonly", (o) => o.get(k)), bput = (s, k, v) => tx(s, "readwrite", (o) => o.put(v, k)), bdel = (s, k) => tx(s, "readwrite", (o) => o.delete(k));
   /* ---- images ---- */
   async function shrink(blob, max, q) {
@@ -35575,7 +35811,7 @@ html[data-palette=p5] body.dark-mode .neu-btn-accent,html[data-palette=p5] body.
   /* ---- videos view ---- */
   async function viewVideos() {
     freeUrls(); const d = V(), th = {};
-    for (const it of d.items) { const b = await bget("thumb", it.id).catch(() => null); th[it.id] = b ? objUrl(b) : it.thumbUrl || placeholder(it.title, it.src); }
+    await Promise.all(d.items.map(async (it) => { const b = await bget("thumb", it.id).catch(() => null); th[it.id] = b instanceof Blob && b.size ? objUrl(b) : it.thumbUrl || placeholder(it.title, it.src); }));
     const cats = [...new Set(d.items.map((i) => i.cat).filter(Boolean))], list = d.items.filter((i) => (!S.vf || i.folder === S.vf) && (!S.cat || i.cat === S.cat)).sort((a, b) => b.at - a.at);
     let h = top() + `<div class="p99-row"><input type="url" id="p99-url" placeholder="الصق رابط الفيديو هنا" dir="ltr"><button type="button" class="neu-btn-accent" data-p99="vadd" ${S.busy ? "disabled" : ""}>${S.busy ? "جارٍ الجلب…" : "إضافة"}</button></div>${msg()}
     <div class="p99-row"><select data-p99s="vf" aria-label="المجلد"><option value="">كل المجلدات</option>${d.folders.map((f) => `<option value="${f.id}" ${S.vf === f.id ? "selected" : ""}>${esc(f.name)}</option>`).join("")}</select><button type="button" class="neu-btn-sm" data-p99="vnewf">+ مجلد</button>${S.vf ? `<button type="button" class="neu-btn-sm" data-p99="vrenf">إعادة تسمية</button><button type="button" class="neu-btn-sm" data-p99="vdelf">${S.confirm === "vf" ? "تأكيد حذف المجلد" : "حذف المجلد"}</button>` : ""}</div>
@@ -35704,7 +35940,7 @@ html[data-palette=p5] body.dark-mode .neu-btn-accent,html[data-palette=p5] body.
     } else {
       const f = d.folders.find((x) => x.id === S.qf); if (!f) { S.qf = ""; return viewQuotes(); }
       const imgs = d.images.filter((i) => i.folder === f.id).sort((a, b) => a.at - b.at), us = {};
-      for (const i of imgs) { const b = await bget("img", i.id).catch(() => null); if (b) us[i.id] = objUrl(b); }
+      await Promise.all(imgs.map(async (i) => { const b = await bget("img", i.id).catch(() => null); if (b instanceof Blob && b.size) us[i.id] = objUrl(b); }));
       h = top() + `<div class="p99-row"><button type="button" class="neu-btn-sm" data-p99="qback">← ${f.parent ? "المجلد الأعلى" : "المجلدات"}</button><b>${qPath(d, f).map((x) => esc(x.name)).join(" ‹ ")}</b></div>
       <div class="p99-row"><button type="button" class="neu-btn-accent" data-p99="qadd">+ إضافة صور</button><input type="file" id="p99-imgs" accept="image/*" multiple hidden><button type="button" class="neu-btn-sm" data-p99="qnewsub">+ مجلد فرعي</button><button type="button" class="neu-btn-sm" data-p99="qren">تعديل</button><button type="button" class="neu-btn-sm" data-p99="qdelf">${S.confirm === "qf" ? "تأكيد حذف المجلد وما بداخله" : "حذف المجلد"}</button></div>${msg()}
       <div class="p99-row p18-link"><input type="url" id="p18-qurl" dir="ltr" placeholder="رابط صورة أو ملف zip (Dropbox أو رابط مباشر)"><button type="button" class="neu-btn-sm" data-p99="qlink" ${S.busy ? "disabled" : ""}>إضافة من رابط</button></div>
@@ -35776,7 +36012,7 @@ html[data-palette=p5] body.dark-mode .neu-btn-accent,html[data-palette=p5] body.
   }
   async function viewBooks() {
     freeUrls(); const d = L(), cur = S.lf, curF = d.folders.find((f) => f.id === cur), subs = d.folders.filter((f) => f.parent === cur), files = d.files.filter((f) => f.folder === cur).sort((a, b) => a.name.localeCompare(b.name, "ar")), th = {}, pics = {};
-    for (const f of files) { const b = f.th ? await bget("bthumb", f.id).catch(() => null) : null; th[f.id] = b ? objUrl(b) : tile(EXT(f.name), f.name); }
+    await Promise.all(files.map(async (f) => { const b = f.th ? await bget("bthumb", f.id).catch(() => null) : null; th[f.id] = b instanceof Blob && b.size ? objUrl(b) : tile(EXT(f.name), f.name); }));
     for (const f of [...subs, curF].filter(Boolean)) pics[f.id] = await libPic(f);
     const path = folderPath(d, cur), cats = [...new Set(subs.flatMap(catsOf))]; let h = top();
     if (!cur) {
@@ -36063,7 +36299,7 @@ html[data-palette=p5] body.dark-mode .neu-btn-accent,html[data-palette=p5] body.
   async function prepare(data, sel, cur) {
     const ls = data.localStorage = data.localStorage || {};
     for (const k of new Set([...Object.keys(ls), ...Object.keys(localStorage)])) if (allowed(k) && !sel.has(groupOf(k))) { const v = localStorage.getItem(k); if (v === null) delete ls[k]; else ls[k] = v; }
-    if (!sel.has("x_tr")) data.translations = await cur.tr();
+    if (!sel.has("x_tr")) { data.translations = []; data.__keepTr = true; } /* 0.10.8: التنزيلات الحالية تبقى كما هي دون قراءتها كلها وإعادة كتابتها */
     if (!sel.has("x_lex")) data.lexicons = await cur.lex();
     if (!sel.has("x_nb")) { const nb = await cur.nb(); if (nb) data.notebook = nb; else delete data.notebook; }
     if (!sel.has("x_ch")) { const ch = await cur.church(); if (ch) data.church = ch; else delete data.church; }
@@ -36121,7 +36357,7 @@ html[data-palette=p5] body.dark-mode .neu-btn-accent,html[data-palette=p5] body.
     set(pct, stage, done, total, extra) {
       const w = this.el; if (!w) return; pct = Math.max(0, Math.min(100, pct));
       w.querySelector(".p103-bar i").style.width = pct + "%"; w.querySelector(".p103-pc").textContent = AR(Math.round(pct)) + "٪";
-      if (stage) w.querySelector(".p103-st").textContent = stage;const lock=document.getElementById("asfar-import-lock");if(lock)lock.textContent=(stage||"جارٍ الاستيراد")+" · "+Math.round(pct)+"٪. سجل الاسترجاع محفوظ؛ اترك الصفحة مفتوحة.";
+      if (stage) w.querySelector(".p103-st").textContent = stage;
       const n = w.querySelector(".p103-nums"); let t = "";
       if (total) t = "تم " + AR(done) + " من " + AR(total) + " · المتبقي " + AR(Math.max(0, total - done));
       if (extra) t += (t ? " · " : "") + extra; n.textContent = t;
@@ -36157,7 +36393,7 @@ html[data-palette=p5] body.dark-mode .neu-btn-accent,html[data-palette=p5] body.
     if (v === null || typeof v !== "object") return v;
     if (Array.isArray(v)) return v.map(dec);
     if (typeof v.$b === "string") return new Blob(unb64(v.$b), { type: v.t || "" });
-    if (typeof v.$a === "string") return new Blob(unb64(v.$a)).arrayBuffer ? new Uint8Array([].concat(...unb64(v.$a).map((u) => Array.from(u)))).buffer : null;
+    if (typeof v.$a === "string") { const u = unb64(v.$a), n = u.reduce((a, x) => a + x.length, 0), buf = new Uint8Array(n); let o = 0; u.forEach((x) => { buf.set(x, o); o += x.length; }); return buf.buffer; }
     if (typeof v.$ta === "string") { const u = unb64(v.$ta), n = u.reduce((a, x) => a + x.length, 0), buf = new Uint8Array(n); let o = 0; u.forEach((x) => { buf.set(x, o); o += x.length; }); const K = window[v.k]; return K && K !== DataView ? new K(buf.buffer) : buf; }
     if (typeof v.$d === "number") return new Date(v.$d);
     const o = {}; for (const k of Object.keys(v)) o[k] = dec(v[k]); return o;
@@ -36165,7 +36401,7 @@ html[data-palette=p5] body.dark-mode .neu-btn-accent,html[data-palette=p5] body.
   const idbReq = (r) => new Promise((res, rej) => { r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); });
   const txDone = (tx) => new Promise((res, rej) => { tx.oncomplete = () => res(); tx.onerror = () => rej(tx.error); tx.onabort = () => rej(tx.error || new Error("abort")); });
   async function listDbs() { try { return (await indexedDB.databases()).map((d) => d.name).filter(Boolean); } catch { return [...LIB_DB, "asfar_orig_v1", "asfar_hadith_v1", "asfar_qtafsir_v1", "asfar94", "asfar_voice43"]; } }
-  const wanted = (name, sel) => !["asfar_workspaces_v1","asfar-recovery-v108","asfar-recovery-validation-v108"].includes(name) && !SKIP_DB.includes(name) && name.startsWith("asfar") && (LIB_DB.includes(name) ? sel.has("x_lib") : sel.has("x_idb"));
+  const wanted = (name, sel) => !SKIP_DB.includes(name) && name.startsWith("asfar") && (LIB_DB.includes(name) ? sel.has("x_lib") : sel.has("x_idb"));
   /* ---------- export ---------- */
   window.asfarBuildBackupBlob = async function (payload, sel, prog) {
     const json = JSON.stringify(payload);
@@ -36204,14 +36440,10 @@ html[data-palette=p5] body.dark-mode .neu-btn-accent,html[data-palette=p5] body.
     const names = Object.keys(idb).filter((n) => wanted(n, sel));
     let total = 0, done = 0, skipped = 0; names.forEach((n) => Object.values(idb[n].stores).forEach((s) => { total += s.rows.length; }));
     for (const n of names) {
-      const src = idb[n]; let db = await new Promise((res, rej) => { const r = indexedDB.open(n); r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); });
-      const miss = Object.keys(src.stores).filter((s) => !db.objectStoreNames.contains(s));
-      if (miss.length && db.objectStoreNames.length === 0) {
-        const ver = Math.max(Number(src.v) || 1, db.version + 1); db.close();
-        db = await new Promise((res, rej) => { const r = indexedDB.open(n, ver); r.onupgradeneeded = () => { for (const [sn, s] of Object.entries(src.stores)) { const os = r.result.createObjectStore(sn, { keyPath: s.kp ?? undefined, autoIncrement: !!s.ai }); (s.idx || []).forEach((i) => { try { os.createIndex(i.name, i.kp, { unique: !!i.u, multiEntry: !!i.m }); } catch {} }); } }; r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); });
-      }
+      const src = idb[n]; let db = await window.asfarIdbGuard.openForImport(n);
       for (const [sn, s] of Object.entries(src.stores)) {
-        if (!db.objectStoreNames.contains(sn)) { skipped += s.rows.length; done += s.rows.length; continue; }
+        const nd = await window.asfarIdbGuard.ensureStore(db, n, { sn, kp: s.kp, ai: s.ai, idx: s.idx });
+        if (!nd) { skipped += s.rows.length; done += s.rows.length; continue; } db = nd;
         if (mode === "replace") { const tx = db.transaction(sn, "readwrite"); tx.objectStore(sn).clear(); await txDone(tx); }
         for (let i = 0; i < s.rows.length; i += 20) {
           const batch = s.rows.slice(i, i + 20).map(([k, v]) => [dec(k), dec(v)]);
@@ -36226,7 +36458,6 @@ html[data-palette=p5] body.dark-mode .neu-btn-accent,html[data-palette=p5] body.
     }
     return { names, total, skipped };
   };
-  window.asfarDecodeObject=dec;
   window.asfarHasIdb = (data) => !!(data && data.idb && typeof data.idb === "object");
   window.asfarIdbCount = (data, lib) => { let c = 0; for (const [n, d] of Object.entries(data?.idb || {})) { if (SKIP_DB.includes(n)) continue; if (LIB_DB.includes(n) === lib) Object.values(d.stores || {}).forEach((s) => { c += s.rows?.length || 0; }); } return c; };
 })();
@@ -36288,7 +36519,7 @@ body.p113-lib #p99-ov{bottom:calc(var(--ds-tab-h) + env(safe-area-inset-bottom,0
   const txDone = (tx) => new Promise((res, rej) => { tx.oncomplete = () => res(); tx.onerror = () => rej(tx.error); tx.onabort = () => rej(tx.error || new Error("abort")); });
   const openDb = (name) => new Promise((res, rej) => { const r = indexedDB.open(name); r.onupgradeneeded = () => { try { r.transaction.abort(); } catch {} }; r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error || new Error("open " + name)); r.onblocked = () => rej(new Error("blocked " + name)); });
   async function listDbs() { try { return (await indexedDB.databases()).map((d) => d.name).filter(Boolean); } catch { return [...LIB_DB, "asfar_orig_v1", "asfar_hadith_v1", "asfar_qtafsir_v1", "asfar94", "asfar_voice43"]; } }
-  const wanted = (name, sel) => !["asfar_workspaces_v1","asfar-recovery-v108","asfar-recovery-validation-v108"].includes(name) && !SKIP_DB.includes(name) && name.startsWith("asfar") && (LIB_DB.includes(name) ? sel.has("x_lib") : sel.has("x_idb"));
+  const wanted = (name, sel) => !SKIP_DB.includes(name) && name.startsWith("asfar") && (LIB_DB.includes(name) ? sel.has("x_lib") : sel.has("x_idb"));
   async function decode(v, take) {
     if (v === null || typeof v !== "object") return v;
     if (Array.isArray(v)) { const o = []; for (const x of v) o.push(await decode(x, take)); return o; }
@@ -36316,7 +36547,7 @@ body.p113-lib #p99-ov{bottom:calc(var(--ds-tab-h) + env(safe-area-inset-bottom,0
       const i = u.indexOf(10); if (i >= 0) { end = pos + i; break scan; } pos += u.length;
     }
     const text = await file.slice(0, end).text();
-    try{return { data: JSON.parse(text), end: Math.min(file.size, end + 1) };}catch(e){return {data:JSON.parse(await file.text()),end:file.size};}
+    return { data: JSON.parse(text), end: Math.min(file.size, end + 1) };
   };
   window.asfarIdbImportStream = async function (file, from, data, sel, mode, prog, p0, p1) {
     const man = data.idbManifest; let total = 0; man.dbs.forEach((d) => { total += d.rows; });
@@ -36338,17 +36569,11 @@ body.p113-lib #p99-ov{bottom:calc(var(--ds-tab-h) + env(safe-area-inset-bottom,0
       if (kind === "D") {
         await flush(); if (db) { db.close(); db = null; }
         srcDb = JSON.parse(line.slice(tab + 1)); dbName = srcDb.name; cur = null; inDb = wanted(dbName, sel);
-        if (inDb) db = await new Promise((res, rej) => { const r = indexedDB.open(dbName); r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); });
+        if (inDb) db = await window.asfarIdbGuard.openForImport(dbName);
       } else if (kind === "S") {
         await flush(); const s = JSON.parse(line.slice(tab + 1)); cur = null;
         if (!inDb) continue;
-        if (!db.objectStoreNames.contains(s.sn) && db.objectStoreNames.length === 0) {
-          /* empty database: create it with the backup's stores (this one store now; later stores are added the same way) */
-        }
-        if (!db.objectStoreNames.contains(s.sn)) {
-          const ver = Math.max(Number(srcDb.v) || 1, db.version + 1); db.close();
-          db = await new Promise((res, rej) => { const r = indexedDB.open(dbName, ver); r.onupgradeneeded = () => { const os = r.result.createObjectStore(s.sn, { keyPath: s.kp ?? undefined, autoIncrement: !!s.ai }); (s.idx || []).forEach((i) => { try { os.createIndex(i.name, i.kp, { unique: !!i.u, multiEntry: !!i.m }); } catch {} }); }; r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); });
-        }
+        const nd = await window.asfarIdbGuard.ensureStore(db, dbName, s); if (!nd) continue; db = nd;
         cur = s;
         if (mode === "replace") { const tx = db.transaction(s.sn, "readwrite"); tx.objectStore(s.sn).clear(); await txDone(tx); }
       } else if (kind === "R") {
@@ -36370,7 +36595,6 @@ body.p113-lib #p99-ov{bottom:calc(var(--ds-tab-h) + env(safe-area-inset-bottom,0
   function unb(s) { const bin = atob(s), u = new Uint8Array(bin.length); for (let j = 0; j < bin.length; j++) u[j] = bin.charCodeAt(j); return u.buffer; }
   const oldCount = window.asfarIdbCount;
   window.asfarIdbCount = (data, lib) => { if (data?.idbManifest) return data.idbManifest.dbs.filter((d) => !SKIP_DB.includes(d.name) && d.lib === lib).reduce((a, d) => a + d.rows, 0); return oldCount ? oldCount(data, lib) : 0; };
-  window.asfarLegacyReader={lines,decode};
   window.asfarIdbKit = { LIB_DB, listDbs, openDb, idbReq, txDone, wanted, mb, tick };
   window.asfarHasIdbStream = (data) => !!data?.idbManifest;
 })();
@@ -36521,22 +36745,18 @@ body.p113-lib #p99-ov{bottom:calc(var(--ds-tab-h) + env(safe-area-inset-bottom,0
     const cd = new DataView(await file.slice(cdOff, cdOff + cdSize).arrayBuffer()), ents = new Map(); let o = 0;
     for (let i = 0; i < n; i++) {
       if (u32(cd, o) !== 0x02014b50) throw new Error("فهرس ملف الضغط تالف.");
-      const e = { crc:u32(cd,o+16), method: u16(cd, o + 10), csize: u32(cd, o + 20), size: u32(cd, o + 24), off: u32(cd, o + 42) }, nl = u16(cd, o + 28), xl = u16(cd, o + 30), cl = u16(cd, o + 32);
+      const e = { method: u16(cd, o + 10), csize: u32(cd, o + 20), size: u32(cd, o + 24), off: u32(cd, o + 42) }, nl = u16(cd, o + 28), xl = u16(cd, o + 30), cl = u16(cd, o + 32);
       const name = dec.decode(new Uint8Array(cd.buffer, o + 46, nl));
       let x = o + 46 + nl; const xe = x + xl;
       while (x + 4 <= xe) { const id = u16(cd, x), sz = u16(cd, x + 2); if (id === 1) { let q = x + 4; if (e.size === 0xFFFFFFFF) { e.size = u64(cd, q); q += 8; } if (e.csize === 0xFFFFFFFF) { e.csize = u64(cd, q); q += 8; } if (e.off === 0xFFFFFFFF) e.off = u64(cd, q); } x += 4 + sz; }
-      if(ents.has(name))throw new Error("اسم مكرر داخل النسخة");
-      if(![0,8].includes(e.method))throw new Error("ضغط غير مدعوم");
       ents.set(name, e); o += 46 + nl + xl + cl;
     }
     const slice = async (e, type) => { const h = new DataView(await file.slice(e.off, e.off + 30).arrayBuffer()); if (u32(h, 0) !== 0x04034b50) throw new Error("ملف الضغط تالف."); const s = e.off + 30 + u16(h, 26) + u16(h, 28); return file.slice(s, s + e.csize, type || ""); };
-    const checked=async(name,type)=>{const e=ents.get(name);if(!e)throw new Error("ملف النسخة ناقص: "+name);const b=await slice(e,type);const out=e.method===0?b:new Blob([await new Response(b.stream().pipeThrough(new DecompressionStream("deflate-raw"))).arrayBuffer()],{type:type||""});if(out.size!==e.size)throw new Error("حجم غير مطابق داخل النسخة: "+name);let crc=0xFFFFFFFF;const r=out.stream().getReader();while(true){const x=await r.read();if(x.done)break;crc=crcStep(crc,x.value);}if(((crc^0xFFFFFFFF)>>>0)!==e.crc)throw new Error("فشل فحص سلامة ملف النسخة: "+name);return out;};
     return {
-      checked,
       has: (name) => ents.has(name),
       names: () => [...ents.keys()],
-      blob:checked,
-      text:async name=>(await checked(name)).text()
+      blob: async (name, type) => { const e = ents.get(name); if (!e) throw new Error("ملف النسخة ناقص: " + name); const b = await slice(e, type); return e.method === 0 ? b : new Blob([await new Response(b.stream().pipeThrough(new DecompressionStream("deflate-raw"))).arrayBuffer()], { type: type || "" }); },
+      text: async (name) => { const e = ents.get(name); if (!e) throw new Error("ملف النسخة ناقص: " + name); const b = await slice(e); return e.method === 0 ? b.text() : unpackText(b); }
     };
   }
   let cache = { file: null, zip: null };
@@ -36555,7 +36775,8 @@ body.p113-lib #p99-ov{bottom:calc(var(--ds-tab-h) + env(safe-area-inset-bottom,0
     if (Array.isArray(v)) { const o = []; for (const x of v) o.push(await decode(x, zip)); return o; }
     if (typeof v.$z === "string") {
       const parts = []; for (let i = 0; i < v.n; i++) parts.push(await zip.blob(v.$z + "." + i, v.t));
-      const blob = new Blob(parts, { type: v.t || "" });
+      /* 0.10.8: نسخة حقيقية في الذاكرة لا مرجع لملف الاستيراد — المراجع لملف مختار تتلف في IndexedDB بعد إعادة التحميل (الكتب والصور والمصغرات). */
+      const blob = new Blob([await new Blob(parts).arrayBuffer()], { type: v.t || "" }); decode.bytes = (decode.bytes || 0) + blob.size;
       if (v.k === "AB") return blob.arrayBuffer();
       if (v.k) { const C = window[v.k], ab = await blob.arrayBuffer(); return C && C !== DataView ? new C(ab) : new Uint8Array(ab); }
       return blob;
@@ -36569,7 +36790,7 @@ body.p113-lib #p99-ov{bottom:calc(var(--ds-tab-h) + env(safe-area-inset-bottom,0
   }
   async function importZip(file, data, sel, mode, prog, p0, p1) {
     const zip = await zipOf(file), man = data.idbManifest; let total = 0; man.dbs.forEach((d) => { total += d.rows; });
-    let done = 0, skipped = 0, db = null, cur = null, dbName = "", inDb = false, srcDb = null, batch = [];
+    let done = 0, skipped = 0, db = null, cur = null, dbName = "", inDb = false, srcDb = null, batch = [], lastRep = 0; decode.bytes = 0;
     const flush = async () => {
       if (batch.length && cur) { const tx = db.transaction(cur.sn, "readwrite"), os = tx.objectStore(cur.sn), inline = os.keyPath !== null; for (const [k, v] of batch) { if (inline) os.put(v); else os.put(v, k); } await K.txDone(tx); }
       batch = [];
@@ -36580,28 +36801,24 @@ body.p113-lib #p99-ov{bottom:calc(var(--ds-tab-h) + env(safe-area-inset-bottom,0
       if (kind === "D") {
         await flush(); if (db) { db.close(); db = null; }
         srcDb = JSON.parse(body); dbName = srcDb.name; cur = null; inDb = K.wanted(dbName, sel);
-        if (inDb) db = await new Promise((res, rej) => { const r = indexedDB.open(dbName); r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); });
+        if (inDb) db = await window.asfarIdbGuard.openForImport(dbName);
       } else if (kind === "S") {
         await flush(); const s = JSON.parse(body); cur = null; if (!inDb) continue;
-        if (!db.objectStoreNames.contains(s.sn)) {
-          const ver = Math.max(Number(srcDb.v) || 1, db.version + 1); db.close();
-          db = await new Promise((res, rej) => { const r = indexedDB.open(dbName, ver); r.onupgradeneeded = () => { const os = r.result.createObjectStore(s.sn, { keyPath: s.kp ?? undefined, autoIncrement: !!s.ai }); (s.idx || []).forEach((i) => { try { os.createIndex(i.name, i.kp, { unique: !!i.u, multiEntry: !!i.m }); } catch {} }); }; r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); });
-        }
+        const nd = await window.asfarIdbGuard.ensureStore(db, dbName, s); if (!nd) continue; db = nd;
         cur = s;
         if (mode === "replace") { const tx = db.transaction(s.sn, "readwrite"); tx.objectStore(s.sn).clear(); await K.txDone(tx); }
       } else if (kind === "R") {
         done++;
         if (!inDb || !cur) { if (inDb) skipped++; continue; }
-        const row = JSON.parse(body), hasBin = body.includes('"$z"');
+        const row = JSON.parse(body);
         batch.push([await decode(row[0], zip), await decode(row[1], zip)]);
-        if (hasBin || batch.length >= 20) await flush();
-        if (done % 10 === 0 || hasBin) await report();
+        if ((decode.bytes || 0) > 24 * 1048576 || batch.length >= 60) { await flush(); decode.bytes = 0; }
+        if (Date.now() - lastRep > 250) { lastRep = Date.now(); await report(); }
       }
     }
     await flush(); if (db) db.close(); await report();
     return { names: man.dbs.map((d) => d.name), total, skipped };
   }
-  window.asfarZipReader={zipOf,zipLines,decode};
   window.asfarIdbImportStream = (file, from, data, sel, mode, prog, p0, p1) => data?.idbManifest?.zip ? importZip(file, data, sel, mode, prog, p0, p1) : importLegacy(file, from, data, sel, mode, prog, p0, p1);
 })();
 </script>
@@ -36712,15 +36929,30 @@ body.p113-lib #p99-ov{bottom:calc(var(--ds-tab-h) + env(safe-area-inset-bottom,0
   navigator.serviceWorker.addEventListener("message", function (e) { if (e.data && e.data.type === "asfar-update") bar(); });
   var last = 0;
   function auto() { var n = Date.now(); if (!reg || n - last < 600000) return; last = n; reg.update().then(function () { if (reg.waiting) bar(); }).catch(function () {}); }
+  /* 0.10.8: نسخة تصل خلال أول ٢٠ ثانية من الفتح (قبل أن يبدأ المستخدم العمل) تُفعَّل وحدها فورًا بدل عرض القديمة ثم شريط التحديث. */
+  var T0 = Date.now(), typed = false;
+  document.addEventListener("input", function () { typed = true; }, { capture: true, once: true });
+  function early() { return Date.now() - T0 < 20000 && !typed && !(window.asfarProg && window.asfarProg.el); }
+  function silent() {
+    if (!reg || !reg.waiting) return;
+    var k = "asfar_sw_auto_v1", last = 0; try { last = Number(sessionStorage.getItem(k) || 0); } catch (e) {}
+    if (Date.now() - last < 30000) return bar();
+    try { sessionStorage.setItem(k, String(Date.now())); } catch (e) {}
+    var done = false;
+    navigator.serviceWorker.addEventListener("controllerchange", function () { if (!done) { done = true; location.reload(); } });
+    reg.waiting.postMessage({ type: "SKIP_WAITING" });
+    setTimeout(function () { if (!done) bar(); }, 5000);
+  }
+  function ready() { if (!navigator.serviceWorker.controller) return; if (early()) silent(); else bar(); }
   window.addEventListener("load", function () {
     navigator.serviceWorker.register("./sw.js", { updateViaCache: "none" }).then(function (r) {
       reg = r;
-      if (r.waiting && navigator.serviceWorker.controller) bar();
+      if (r.waiting) ready();
       r.addEventListener("updatefound", function () {
         var w = r.installing;
-        if (w) w.addEventListener("statechange", function () { if (w.state === "installed" && navigator.serviceWorker.controller) bar(); });
+        if (w) w.addEventListener("statechange", function () { if (w.state === "installed") ready(); });
       });
-      auto();
+      last = 0; auto();
       document.addEventListener("visibilitychange", function () { if (document.visibilityState === "visible") auto(); });
     }).catch(function () {});
   });
@@ -36758,12 +36990,17 @@ body.p113-lib #p99-ov{bottom:calc(var(--ds-tab-h) + env(safe-area-inset-bottom,0
   function nameOf(row) { return String((row && (row.name || row.title || row.nameAr)) || row.id); }
   async function listRows() {
     var c = ctx(); if (!c || !c.openDownloadDb) return null;
-    var db = await c.openDownloadDb();
-    return await new Promise(function (resolve, reject) {
-      var out = [], req = db.transaction(c.DOWNLOAD_STORE, "readonly").objectStore(c.DOWNLOAD_STORE).openCursor();
-      req.onsuccess = function () { var cur = req.result; if (!cur) return resolve(out); var r = cur.value || {}; out.push({ id: String(r.id), name: nameOf(r), complete: !!r.complete, kind: kindOf(r.id, r), at: r.downloadedAt || 0 }); cur.continue(); };
-      req.onerror = function () { reject(req.error); };
-    });
+    var db = await c.openDownloadDb(), m = readM();
+    /* 0.10.8: المفاتيح فقط — كان يقرأ كل نصوص التنزيلات كاملة عند كل تشغيل فيبطؤ التطبيق. القيمة تُقرأ فقط لعنصر غير مسجّل. */
+    var keys = await new Promise(function (resolve, reject) { var q = db.transaction(c.DOWNLOAD_STORE, "readonly").objectStore(c.DOWNLOAD_STORE).getAllKeys(); q.onsuccess = function () { resolve(q.result || []); }; q.onerror = function () { reject(q.error); }; });
+    var out = [];
+    for (var i = 0; i < keys.length; i++) {
+      var id = String(keys[i]), it = m.items[id];
+      if (it && it.name) { out.push({ id: id, name: it.name, complete: !!it.complete, kind: it.kind || kindOf(id, null), at: it.at || 0 }); continue; }
+      var r = await new Promise(function (resolve) { var q = db.transaction(c.DOWNLOAD_STORE, "readonly").objectStore(c.DOWNLOAD_STORE).get(keys[i]); q.onsuccess = function () { resolve(q.result || {}); }; q.onerror = function () { resolve({}); }; });
+      out.push({ id: id, name: nameOf(Object.assign({ id: id }, r)), complete: !!r.complete, kind: kindOf(id, r), at: r.downloadedAt || 0 });
+    }
+    return out;
   }
   /* 0.10.6: أصل كل عنصر في السجل — "local" رصده هذا الجهاز فعلًا، "imported" جاء من نسخة احتياطية/مزامنة (قائمة مرغوبة لا جرد مرصود). "فُقد" تُقال فقط عن local. */
   async function scan() {
@@ -37617,110 +37854,6 @@ window.__p18Toast=function(m){
   sync();
 })();
 
-</script>
-<script id="asfar-recovery-108">/* 0.10.8: durable recovery before import, streaming archive validation and staged rows. */
-(()=>{
-'use strict';
-const S=window.asfarSafeDb, J='asfar-recovery-v108', core=['asfar_translation_library_v1','asfar_linguistic_v1','asfar_notebook_v1','asfar_church_library_v1','asfar-personal-v1'];
-const safeName=n=>typeof n==='string'&&n.startsWith('asfar')&&n!==J&&n!=='asfar-recovery-validation-v108';
-const fail=m=>{throw new Error(m);};
-const jd=()=>S.get(J,1,d=>{for(const n of ['meta','before','stage'])if(!d.objectStoreNames.contains(n))d.createObjectStore(n);});
-const put=async(n,k,v)=>S.tx(await jd(),n,'readwrite',t=>t.objectStore(n).put(v,k));
-const read=async(n,k)=>S.tx(await jd(),n,'readonly',t=>t.objectStore(n).get(k));
-const clear=async()=>S.tx(await jd(),['meta','before','stage'],'readwrite',t=>{for(const n of ['meta','before','stage'])t.objectStore(n).clear();});
-let active=null,release=null,lockDone=Promise.resolve(),curtain=null,staging=false;
-const channel=typeof BroadcastChannel!=='undefined'?new BroadcastChannel('asfar-tabs-108'):null;const tabId=crypto.randomUUID();let otherTab=false;channel?.addEventListener('message',e=>{if(e.data?.type==='probe'&&e.data.id!==tabId)channel.postMessage({type:'present',id:tabId});if(e.data?.type==='present'&&e.data.id!==tabId)otherTab=true;});
-const owner=()=>localStorage.getItem('asfar_personal_owner_v1')||'guest';
-const identity=()=>JSON.stringify([owner(),localStorage.getItem('asfar_cloud_account_v1')]);
-const lock=async()=>{
- if(window.asfarImportBusy)fail('هناك استيراد جارٍ بالفعل.');
- await lockDone;window.asfarImportBusy=true;
- if(!navigator.locks){window.asfarImportBusy=false;fail('المتصفح لا يدعم قفل الاستيراد الآمن.');}
- await new Promise((resolve,reject)=>{lockDone=navigator.locks.request('asfar-import-v108',{ifAvailable:true},async l=>{if(!l){window.asfarImportBusy=false;reject(new Error('هناك استيراد في نافذة أخرى.'));return;}const held=new Promise(r=>release=r);resolve();await held;}).catch(reject);});
- curtain=document.createElement('div');curtain.id='asfar-import-lock';curtain.dataset.nativeEvents='';curtain.style.cssText='position:fixed;inset:0;background:#0009;z-index:2147483000;display:grid;place-items:center;color:white;direction:rtl;padding:24px';curtain.textContent='جارٍ فحص النسخة وتجهيز سجل الاسترجاع. اترك الصفحة مفتوحة ولا تستخدم نوافذ أسفار الأخرى.';document.body.append(curtain);
-};
-const unlock=()=>{window.asfarImportBusy=false;release?.();release=null;curtain?.remove();curtain=null;};
-const guard=()=>{if(active&&identity()!==active.identity)fail('تغير الحساب أثناء العملية. سجل الاسترجاع محفوظ؛ لا تكرر الاستيراد.');};
-const openOwned=(name,stores)=>new Promise((resolve,reject)=>{
- let cancelled=false;const r=indexedDB.open(name);const timer=setTimeout(()=>{cancelled=true;reject(new Error('قاعدة مشغولة: '+name+'؛ أغلق النوافذ الأخرى.'));},8000);
- r.onupgradeneeded=()=>{if(!stores){r.transaction.abort();return;}for(const s of stores)create(r.result,s);};
- r.onerror=()=>{clearTimeout(timer);reject(r.error);};r.onsuccess=()=>{clearTimeout(timer);if(cancelled){r.result.close();return;}resolve(r.result);};
-});
-function create(d,s){const o=d.createObjectStore(s.sn,{keyPath:s.kp??undefined,autoIncrement:!!s.ai});for(const i of s.idx||[])o.createIndex(i.name,i.kp,{unique:!!i.u,multiEntry:!!i.m});}
-const schema=d=>[...d.objectStoreNames].map(sn=>{const o=d.transaction(sn).objectStore(sn);return {sn,kp:o.keyPath,ai:o.autoIncrement,idx:[...o.indexNames].map(name=>{const i=o.index(name);return{name,kp:i.keyPath,u:i.unique,m:i.multiEntry};})};});
-async function* chunks(d,sn){let after;while(true){const rows=await new Promise((resolve,reject)=>{let a=[];const t=d.transaction(sn),q=t.objectStore(sn).openCursor(after===undefined?null:IDBKeyRange.lowerBound(after,true));q.onsuccess=()=>{const c=q.result;if(c&&a.length<20){a.push([c.key,c.value]);c.continue();}};t.oncomplete=()=>resolve(a);t.onabort=()=>reject(t.error);t.onerror=()=>{};});if(!rows.length)return;yield rows;after=rows[rows.length-1][0];}}
-async function snapshot(){
- if(!indexedDB.databases)fail('تعذر حصر قواعد الجهاز بأمان.');
- active.local=Object.fromEntries(Object.keys(localStorage).map(k=>[k,localStorage.getItem(k)]));active.dbs=[];
- for(const info of await indexedDB.databases())if(safeName(info.name)){
-  guard();const d=await openOwned(info.name);try{const m={name:info.name,stores:schema(d)};for(const st of m.stores){st.chunks=0;st.rows=0;for await(const rows of chunks(d,st.sn)){const index=st.chunks++;await put('before',[info.name,st.sn,index],rows);if(!await equal(rows,await read('before',[info.name,st.sn,index])))fail('فشل التحقق من سجل الاسترجاع');st.rows+=rows.length;}}active.dbs.push(m);}finally{d.close();}
- }
- // Include absent core stores so newly created data can be removed on rollback.
- await put('meta','active',active);
-}
-function keyOf(s,k,v){if(s.kp===null||s.kp===undefined)return k;const val=p=>p.split('.').reduce((a,n)=>a?.[n],v);return Array.isArray(s.kp)?s.kp.map(val):val(s.kp);}
-async function stage(file,from,data,sel){
- active.plan=[];let db=null,st=null,count=0,seq=0;
- const dbStart=m=>{if(!safeName(m.name))fail('اسم قاعدة غير مسموح في النسخة');db={name:m.name,stores:[],selected:!core.includes(m.name)&&m.name!=='asfar_workspaces_v1'&&window.asfarIdbKit.wanted(m.name,sel)};if(active.plan.some(x=>x.name===db.name))fail('قاعدة مكررة');active.plan.push(db);st=null;};
- const storeStart=m=>{if(!db||!m||typeof m.sn!=='string'||!m.sn)fail('ترتيب مخازن غير صالح');st={...m,rows:0,seq:[]};if(db.stores.some(x=>x.sn===st.sn))fail('مخزن مكرر');db.stores.push(st);};
- const row=async pair=>{if(!db||!st||!Array.isArray(pair)||pair.length!==2)fail('صف بيانات غير صالح');const k=keyOf(st,pair[0],pair[1]);if(k!==undefined)IDBKeyRange.only(k);else fail('مفتاح مفقود؛ لا يمكن التحقق الآمن من المفتاح التلقائي');structuredClone(pair);if(db.selected){await put('stage',seq,pair);st.seq.push(seq++);}st.rows++;count++;};
- if(data.idb){for(const [name,b]of Object.entries(data.idb)){dbStart({name});if(!b.stores)fail('مخازن مفقودة');for(const [sn,x]of Object.entries(b.stores)){storeStart({...x,sn});if(!Array.isArray(x.rows))fail('صفوف غير صالحة');for(const p of x.rows)await row(p.map(window.asfarDecodeObject));}}}
- else if(data.idbManifest){
-  const zip=data.idbManifest.zip?await window.asfarZipReader.zipOf(file):null;
-  if(zip)for(const name of zip.names())await zip.checked(name);
-  const iterable=zip?window.asfarZipReader.zipLines(zip):window.asfarLegacyReader.lines(file,from);
-  const it=iterable[Symbol.asyncIterator]();let n;
-  while(!(n=await it.next()).done){const text=zip?n.value:n.value[0];if(!text.trim())continue;const tab=text.indexOf('\t'),kind=text.slice(0,tab),body=text.slice(tab+1);if(kind==='D')dbStart(JSON.parse(body));else if(kind==='S')storeStart(JSON.parse(body));else if(kind==='R'){
-   if(zip){const x=JSON.parse(body);await row([await window.asfarZipReader.decode(x[0],zip),await window.asfarZipReader.decode(x[1],zip)]);}
-   else{const t=body.indexOf('\t'),len=Number(body.slice(0,t)),p=JSON.parse(body.slice(t+1)),parts=[];if(!Number.isSafeInteger(len)||len<0)fail('عدد قطع غير صالح');for(let i=0;i<len;i++){const v=await it.next();if(v.done||!v.value[0].startsWith('C\t'))fail('ملف النسخة ناقص');const bin=atob(v.value[0].slice(2));parts.push(Uint8Array.from(bin,c=>c.charCodeAt(0)));}let ix=0;const take=async ph=>{if(!Number.isSafeInteger(ph.n)||ph.n<0||ix+ph.n>parts.length)fail('قطع مفقودة');const b=new Blob(parts.slice(ix,ix+=ph.n),{type:ph.t||''});return b;};await row([await window.asfarLegacyReader.decode(p[0],take),await window.asfarLegacyReader.decode(p[1],take)]);if(ix!==parts.length)fail('قطع زائدة');}
-  }else fail('نوع سطر غير معروف');}
-  const manifest=data.idbManifest.dbs;if(!Array.isArray(manifest)||manifest.length!==active.plan.length)fail('فهرس القواعد لا يطابق المحتوى');for(const m of manifest){const p=active.plan.find(x=>x.name===m.name);if(!p||p.stores.reduce((n,s)=>n+s.rows,0)!==m.rows)fail('عدد صفوف النسخة لا يطابق الفهرس');}
- }
- return count;
-}
-async function validateStaged(){
- const name='asfar-recovery-validation-v108';
- const remove=()=>new Promise((r,j)=>{const q=indexedDB.deleteDatabase(name);q.onsuccess=r;q.onerror=()=>j(q.error);q.onblocked=()=>j(new Error('فحص سابق مشغول'));});
- await remove();let d;try{
- const q=indexedDB.open(name,1);d=await new Promise((r,j)=>{q.onupgradeneeded=()=>{q.result.createObjectStore('core-translations',{keyPath:'id'});q.result.createObjectStore('core-lexicons',{keyPath:'id'});for(const [i,p]of active.plan.entries())for(const [k,s]of p.stores.entries())create(q.result,{...s,sn:i+':'+k});};q.onsuccess=()=>r(q.result);q.onerror=()=>j(q.error);});
- for(const [store,rows]of [['core-translations',active.expectedTranslations||[]],['core-lexicons',active.expectedLexicons||[]]])for(let a=0;a<rows.length;a+=20)await S.tx(d,store,'readwrite',t=>{for(const row of rows.slice(a,a+20))t.objectStore(store).add(row);});
- for(const [i,p]of active.plan.entries())if(p.selected){
-  // Refuse incompatible destination schemas before changing any live records.
-  const existing=(await indexedDB.databases()).some(x=>x.name===p.name);if(existing){const live=await openOwned(p.name);try{for(const st of p.stores)if(live.objectStoreNames.contains(st.sn)){const o=live.transaction(st.sn).objectStore(st.sn);if(JSON.stringify(o.keyPath)!==JSON.stringify(st.kp??null)||o.autoIncrement!==!!st.ai)fail('بنية المخزن غير متوافقة: '+p.name+'/'+st.sn);}}finally{live.close();}}
-  for(const [k,st]of p.stores.entries())for(let z=0;z<st.seq.length;z+=20){const rows=[];for(const id of st.seq.slice(z,z+20))rows.push(await read('stage',id));await S.tx(d,i+':'+k,'readwrite',t=>{const o=t.objectStore(i+':'+k);for(const [key,v]of rows)o.keyPath===null?o.add(v,key):o.add(v);});}
- }
- }finally{d?.close();await remove();}
-}
-async function ensureStores(name,stores){S.close(name);let d=await openOwned(name,stores);const missing=stores.filter(s=>!d.objectStoreNames.contains(s.sn));if(!missing.length)return d;const v=d.version+1;d.close();return new Promise((resolve,reject)=>{let stopped=false;const q=indexedDB.open(name,v),tm=setTimeout(()=>{stopped=true;reject(new Error('ترقية قاعدة محجوبة: '+name));},8000);q.onupgradeneeded=()=>{if(stopped){q.transaction.abort();return;}for(const s of missing)create(q.result,s);};q.onsuccess=()=>{clearTimeout(tm);if(stopped)q.result.close();else resolve(q.result);};q.onerror=()=>{clearTimeout(tm);reject(q.error);};});}
-async function applyGeneric(mode,prog){let done=0;const total=active.plan.filter(p=>p.selected).reduce((n,p)=>n+p.stores.reduce((a,s)=>a+s.rows,0),0);for(const p of active.plan)if(p.selected){guard();const d=await ensureStores(p.name,p.stores);try{for(const st of p.stores){if(mode==='replace')await S.tx(d,st.sn,'readwrite',t=>t.objectStore(st.sn).clear());for(let i=0;i<st.seq.length;i+=20){guard();const a=[];for(const id of st.seq.slice(i,i+20))a.push(await read('stage',id));await S.tx(d,st.sn,'readwrite',t=>{const o=t.objectStore(st.sn);for(const [k,v]of a)o.keyPath===null?o.put(v,k):o.put(v);});for(const [k,v]of a){const key=keyOf(st,k,v);if(key===undefined)fail('المفتاح التلقائي غير مدعوم للتحقق الآمن');const got=await S.tx(d,st.sn,'readonly',t=>t.objectStore(st.sn).get(key));if(!await equal(got,v))fail('فشل تحقق محتوى الصف');}done+=a.length;active.committed=done;active.phase=p.name+'/'+st.sn;await put('meta','active',active);prog?.set(30+(total?done/total:1)*68,'حُفظت دفعة: '+active.phase,done,total);}}}finally{d.close();}}return{total:done,skipped:0};}
-async function rollback(){
- const failures=[];if(!active)return failures;if(identity()!==active.identity)return ['تغير الحساب؛ لم يُنفذ استرجاع تلقائي لحماية الحساب الآخر.'];
- window.asfarIdb?.discardPending();S.closeAll();
- for(const m of active.dbs){try{guard();const d=await ensureStores(m.name,m.stores);try{if(d.objectStoreNames.length)await S.tx(d,[...d.objectStoreNames],'readwrite',t=>{for(const n of d.objectStoreNames)t.objectStore(n).clear();});for(const st of m.stores)for(let c=0;c<st.chunks;c++){const rows=await read('before',[m.name,st.sn,c]);if(!rows)fail('دفعة استرجاع مفقودة');await S.tx(d,st.sn,'readwrite',t=>{const o=t.objectStore(st.sn);for(const [k,v]of rows)o.keyPath===null?o.put(v,k):o.put(v);});}
- // Compare each stored value, not just record counts.
- for(const st of m.stores){let c=0;for await(const rows of chunks(d,st.sn)){const old=await read('before',[m.name,st.sn,c++]);if(!await equal(rows,old))fail('فشل تحقق الاسترجاع');}if(c!==st.chunks)fail('عدد دفعات الاسترجاع غير مطابق');}
- }finally{d.close();}}catch(e){failures.push(m.name+': '+e.message);}}
- // Databases absent before this operation have no original rows. Leave their schema but remove imported rows.
- for(const info of await indexedDB.databases())if(safeName(info.name)&&!active.dbs.some(d=>d.name===info.name)){try{const d=await openOwned(info.name);try{if(d.objectStoreNames.length)await S.tx(d,[...d.objectStoreNames],'readwrite',t=>{for(const sn of d.objectStoreNames)t.objectStore(sn).clear();});}finally{d.close();}}catch(e){failures.push(info.name+': '+e.message);}}
- try{for(const k of Object.keys(localStorage))if(!(k in active.local))localStorage.removeItem(k);for(const [k,v]of Object.entries(active.local))localStorage.setItem(k,v);if(!await equal(Object.fromEntries(Object.keys(localStorage).map(k=>[k,localStorage.getItem(k)])),active.local))fail('الإعدادات غير مطابقة');}catch(e){failures.push('الإعدادات: '+e.message);}
- window.asfarIdb?.discardPending();return failures;
-}
-async function equal(a,b){if(Object.is(a,b))return true;if(a instanceof Blob&&b instanceof Blob){if(a.size!==b.size||a.type!==b.type)return false;return equal(new Uint8Array(await a.arrayBuffer()),new Uint8Array(await b.arrayBuffer()));}if(a instanceof Date&&b instanceof Date)return +a===+b;if(a instanceof Uint8Array&&b instanceof Uint8Array)return a.length===b.length&&a.every((v,i)=>v===b[i]);if(ArrayBuffer.isView(a)&&ArrayBuffer.isView(b))return equal(new Uint8Array(a.buffer,a.byteOffset,a.byteLength),new Uint8Array(b.buffer,b.byteOffset,b.byteLength));if(a instanceof Uint8Array&&b instanceof Uint8Array)return a.length===b.length&&a.every((v,i)=>v===b[i]);if(a instanceof ArrayBuffer&&b instanceof ArrayBuffer){const x=new Uint8Array(a),y=new Uint8Array(b);return x.length===y.length&&x.every((v,i)=>v===y[i]);}if(a&&b&&typeof a==='object'&&typeof b==='object'){const x=Object.keys(a).sort(),y=Object.keys(b).sort();if(JSON.stringify(x)!==JSON.stringify(y))return false;for(const k of x)if(!await equal(a[k],b[k]))return false;return true;}return false;}
-async function prepare(file,from,data,sel){
- window.asfarImportEnsureIdle?.();otherTab=false;channel?.postMessage({type:'probe',id:tabId});await new Promise(r=>setTimeout(r,300));if(otherTab)fail('أغلق نوافذ أسفار الأخرى قبل الاستيراد.');await lock();staging=true;let ownsPreparation=false;try{if(await read('meta','active'))fail('يوجد استرجاع معلق؛ استخدم زر الاسترجاع قبل استيراد جديد.');if(window.asfarNotebook39?.dirty())fail('احفظ تعديلات المفكرة أولًا.');await window.asfarIdb?.flushForImport();
- await clear();ownsPreparation=true;active={expectedTranslations:data.translations,expectedLexicons:data.lexicons,expectedNotebook:data.notebook?window.asfarNotebook39.validateBackup(data.notebook):null,expectedChurch:data.church,identity:identity(),owner:owner(),phase:'preparing',local:null,dbs:[],plan:[],at:new Date().toISOString(),committed:0};await stage(file,from,data,sel);await validateStaged();await snapshot();guard();active.phase='applying';await put('meta','active',active);if(!await equal(active,await read('meta','active')))fail('فشل التحقق من سجل الاسترجاع');staging=false;if(curtain)curtain.textContent='جارٍ الاستيراد. سجل الاسترجاع محفوظ، لا تغلق الصفحة أو تفتح نافذة أخرى.';
- }catch(e){if(ownsPreparation){await clear().catch(()=>{});active=null;}staging=false;unlock();throw e;}
-}
-async function failed(error){if(!active){unlock();return 'توقف قبل بدء التعديل: '+error.message;}active.phase='rollback';await put('meta','active',active).catch(()=>{});let bad;try{bad=await rollback();}catch(e){bad=['تعذر إكمال الاسترجاع: '+e.message];}if(!bad.length){await clear();active=null;window.asfarRecoveryBlocked=true;unlock();showReload();return 'فشل الاستيراد: '+error.message+'؛ أُعيدت محتويات المخازن والإعدادات وتمت مطابقتها بسجل ما قبل الاستيراد. أعد تحميل الصفحة قبل أي عمل آخر.';}window.asfarRecoveryBlocked=true;await put('meta','failures',bad).catch(()=>{});unlock();showRecovery(bad);return 'فشل الاستيراد والتراجع غير مكتمل. سجل الاسترجاع محفوظ. '+bad.join(' | ');}
-async function complete(){guard();if(active.expectedNotebook){const d=await S.get('asfar_notebook_v1'),all=await S.tx(d,'notes','readonly',t=>t.objectStore('notes').getAll());for(const expected of active.expectedNotebook){const match=all.some(n=>n.owner===active.owner&&n.title===expected.title&&JSON.stringify(n.pages)===JSON.stringify(expected.pages)&&JSON.stringify(n.tags)===JSON.stringify(expected.tags));if(!match)fail('فشل مطابقة محتوى المفكرة المستورد');}}for(const [name,sn,expected,kp]of [['asfar_linguistic_v1','packs',active.expectedLexicons,'id'],['asfar_church_library_v1','downloads',active.expectedChurch?.downloads,'key'],['asfar_church_library_v1','meta',active.expectedChurch?.meta,'key']])if(Array.isArray(expected)&&expected.length){const d=await S.get(name);for(const row of expected){const got=await S.tx(d,sn,'readonly',t=>t.objectStore(sn).get(row[kp]));if(!await equal(got,row))fail('فشل مطابقة محتوى القسم: '+name+'/'+sn);}}const c=window.asfar39Context,d=await c.openDownloadDb();for(const row of active.expectedTranslations||[]){const got=await S.tx(d,c.DOWNLOAD_STORE,'readonly',t=>t.objectStore(c.DOWNLOAD_STORE).get(row.id));if(!await equal(got,row))fail('تعذر مطابقة محتوى النص المستورد: '+row.id);}await window.asfarIdb?.flushForImport();active.phase='verified';await put('meta','active',active);await clear();active=null;window.asfarIdb?.discardPending();unlock();showReload();}
-function showReload(){const el=document.createElement('div');el.dataset.nativeEvents='';el.style.cssText='position:fixed;inset:12px;z-index:2147483647;background:#171717;color:#fff;padding:24px;border:2px solid #e90;border-radius:16px;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:16px;text-align:center';el.dir='rtl';el.textContent='انتهت العملية. أعد تحميل الصفحة قبل أي تعديل آخر لتحديث الحالة في الذاكرة.';const b=document.createElement('button');b.textContent='إعادة تحميل الآن';b.type='button';b.className='neu-btn-accent';b.style.cssText='min-height:44px;padding:8px 16px;margin:8px';b.onclick=()=>location.reload();el.append(b);document.body.append(el);window.asfarRecoveryBlocked=true;}
-function showRecovery(bad=[]){document.getElementById('asfar-recovery-panel')?.remove();const el=document.createElement('div');el.id='asfar-recovery-panel';el.dataset.nativeEvents='';el.dir='rtl';el.style.cssText='position:fixed;inset:12px;z-index:2147483646;background:#171717;color:#fff;padding:24px;overflow:auto;border:2px solid #e90;border-radius:16px';const p=document.createElement('p');p.textContent='توجد عملية استيراد غير مكتملة. لم يُستأنف الاستيراد تلقائيًا. احتفظ بالنسخة الأصلية ولا تمسح بيانات الموقع. يمكنك محاولة إعادة محتويات الجهاز من سجل ما قبل هذه العملية؛ هذا لا يسترجع محاولة قديمة سبقت الإصدار 0.10.8. '+bad.join(' | ');el.append(p);const b=document.createElement('button');b.className='neu-btn-accent';b.style.cssText='min-height:48px;padding:12px 18px;border-radius:12px;margin-top:16px';b.type='button';b.textContent='استرجاع محتويات ما قبل العملية المعلقة';b.onclick=async()=>{b.disabled=true;try{active=await read('meta','active');await lock();const errors=await rollback();if(errors.length){p.textContent='الاسترجاع غير مكتمل، السجل محفوظ: '+errors.join(' | ');}else{await clear();active=null;window.asfarRecoveryBlocked=false;p.textContent='تمت مطابقة المحتويات المسترجعة. أعد تحميل الصفحة الآن.';b.textContent='إعادة تحميل الآن';b.onclick=()=>location.reload();}}catch(e){p.textContent=e.message;}finally{unlock();b.disabled=false;}};el.append(b);document.body.append(el);}
-window.asfarImportRecovery={expectedChurch:x=>{if(active)active.expectedChurch=x;},prepare,failed,complete,applyGeneric,equal,rollback,read,showRecovery};
-window.asfarIdbImport=(_idb,_sel,mode,prog)=>applyGeneric(mode,prog);
-window.asfarIdbImportStream=(_file,_from,_data,_sel,mode,prog)=>applyGeneric(mode,prog);
-window.addEventListener('beforeunload',e=>{if(window.asfarImportBusy){e.preventDefault();e.returnValue='';}});
-(async()=>{try{const a=await read('meta','active');if(a){active=a;window.asfarRecoveryBlocked=true;showRecovery();}else window.asfarRecoveryBlocked=false;}catch(e){window.asfarRecoveryBlocked=true;showRecovery(['تعذر قراءة سجل الاسترجاع: '+e.message]);}})();
-})();
 </script>
 </body>
 </html>
