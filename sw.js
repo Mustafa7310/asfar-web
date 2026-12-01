@@ -1,7 +1,7 @@
-/* أسفار — Service Worker 0.10.8
+/* أسفار — Service Worker 0.11.0
    الصفحة نفسها (index.html) تُجلب من الشبكة أولًا دائمًا مع تجاوز ذاكرة المتصفح، فتظهر أحدث نسخة من أول فتح.
    النسخة المخزّنة تُستخدم فقط عند انقطاع الإنترنت أو بطء الشبكة الشديد. */
-const VERSION = "0.10.8";
+const VERSION = "0.11.0";
 const CACHE = "asfar-shell-" + VERSION;
 const KEEP = new Set([CACHE, "asfar-ocr-assets-v1"]); /* مخزن أدوات OCR تديره الصفحة نفسها */
 const SHELL = ["./", "./index.html", "./manifest.webmanifest", "./icon-192.png"];
